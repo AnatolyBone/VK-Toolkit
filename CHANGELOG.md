@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.12.0
+
+### Added
+
+- Explicit export periods: entire collected history, starting from a date, up to a date, between two dates, or the last N messages.
+- Automatic initial date bounds based on the collected conversation.
+- Live message, attachment and unique-file counts for the selected period.
+
+### Fixed
+
+- Export preview and archive generation now share one range-filter implementation, preventing them from producing different message sets.
+- Invalid, reversed and empty date ranges block export with a clear explanation.
+
 ## 0.11.0
 
 ### Added

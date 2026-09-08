@@ -1,4 +1,4 @@
-import { collectMediaReferences } from './exporter.js';
+import { collectMediaReferences, filterMessagesByRange } from './exporter.js';
 
 const utf8Encoder = new TextEncoder();
 function formatBytes(bytes) { return bytes < 1_048_576 ? `${Math.ceil(bytes / 1024)} КБ` : `${(bytes / 1_048_576).toFixed(1)} МБ`; }
@@ -39,7 +39,7 @@ export class DialogRenderer {
       <div class="vkt-progress" title="Охват CMID"><i data-progress></i></div>
       <div class="vkt-health" data-health data-state="idle">Сбор ещё не запускался</div>
       <div class="vkt-actions"><button data-collect>Собрать</button><button data-pause title="Пауза">Ⅱ</button><button data-stop title="Остановить сбор">■</button><button data-cancel-export title="Отменить экспорт">✕</button><button data-export disabled>ZIP</button></div><div class="vkt-error" hidden></div>
-      <div class="vkt-export-wizard" data-export-wizard hidden><h3>Настройка экспорта</h3><label>Диапазон<select data-range><option value="all">Все собранные сообщения</option><option value="recent">Последние N сообщений</option><option value="dates">Диапазон дат</option></select></label><label data-recent-row hidden>Количество<input data-recent type="number" min="1" max="100000" value="1000"></label><div data-date-row hidden><label>С даты<input data-date-from type="date"></label><label>По дату<input data-date-to type="date"></label></div><label class="vkt-check"><input data-wizard-media type="checkbox"> Скачать медиа в архив</label><label class="vkt-check"><input data-wizard-encrypt type="checkbox"> Зашифровать в VKT</label><div class="vkt-export-summary" data-wizard-summary></div><div class="vkt-wizard-actions"><button type="button" data-wizard-close>Отмена</button><button type="button" data-wizard-start>Начать</button></div></div>`;
+      <div class="vkt-export-wizard" data-export-wizard hidden><h3>Настройка экспорта</h3><label>Период<select data-range><option value="all">Вся собранная переписка</option><option value="since">Начиная с даты</option><option value="until">До выбранной даты</option><option value="dates">Между двумя датами</option><option value="recent">Последние N сообщений</option></select></label><label data-recent-row hidden>Количество<input data-recent type="number" min="1" max="100000" value="1000"></label><label data-date-from-row hidden>Начальная дата<input data-date-from type="date"></label><label data-date-to-row hidden>Конечная дата<input data-date-to type="date"></label><label class="vkt-check"><input data-wizard-media type="checkbox"> Скачать медиа в архив</label><label class="vkt-check"><input data-wizard-encrypt type="checkbox"> Зашифровать в VKT</label><div class="vkt-export-summary" data-wizard-summary></div><div class="vkt-wizard-actions"><button type="button" data-wizard-close>Отмена</button><button type="button" data-wizard-start>Начать</button></div></div>`;
     document.documentElement.appendChild(this.root);
     this.collectButton = this.root.querySelector('[data-collect]');
     this.exportButton = this.root.querySelector('[data-export]');
@@ -47,6 +47,7 @@ export class DialogRenderer {
     this.stopButton = this.root.querySelector('[data-stop]');
     this.cancelExportButton = this.root.querySelector('[data-cancel-export]');
     this.wizard = this.root.querySelector('[data-export-wizard]');
+    this.wizardStartButton = this.root.querySelector('[data-wizard-start]');
     this.collectButton.addEventListener('click', () => this.run(this.onCollect));
     this.exportButton.addEventListener('click', () => this.openExportWizard());
     this.pauseButton.addEventListener('click', this.onPause);
@@ -105,6 +106,11 @@ export class DialogRenderer {
     if (this.exporting || !this.collector.store.stats().count) return;
     this.wizard.querySelector('[data-wizard-media]').checked = this.exportOptions.downloadMedia !== false;
     this.wizard.querySelector('[data-wizard-encrypt]').checked = Boolean(this.exportOptions.encrypt);
+    const dated = this.collector.snapshot().messages.map((message) => String(message.date || '').slice(0, 10)).filter((date) => /^\d{4}-\d{2}-\d{2}$/.test(date)).sort();
+    const fromInput = this.wizard.querySelector('[data-date-from]');
+    const toInput = this.wizard.querySelector('[data-date-to]');
+    if (!fromInput.value) fromInput.value = dated[0] || '';
+    if (!toInput.value) toInput.value = dated.at(-1) || '';
     this.wizard.hidden = false;
     this.updateWizard();
   }
@@ -123,14 +129,12 @@ export class DialogRenderer {
   updateWizard() {
     const options = this.readWizardOptions();
     this.wizard.querySelector('[data-recent-row]').hidden = options.rangeMode !== 'recent';
-    this.wizard.querySelector('[data-date-row]').hidden = options.rangeMode !== 'dates';
-    let messages = this.collector.snapshot().messages;
-    if (options.rangeMode === 'recent') messages = messages.slice(-Math.max(1, options.recentCount));
-    if (options.rangeMode === 'dates') {
-      const from = options.dateFrom ? new Date(`${options.dateFrom}T00:00:00`).valueOf() : -Infinity;
-      const to = options.dateTo ? new Date(`${options.dateTo}T23:59:59.999`).valueOf() : Infinity;
-      messages = messages.filter((message) => { const date = new Date(message.date).valueOf(); return Number.isFinite(date) && date >= from && date <= to; });
-    }
+    this.wizard.querySelector('[data-date-from-row]').hidden = !['since', 'dates'].includes(options.rangeMode);
+    this.wizard.querySelector('[data-date-to-row]').hidden = !['until', 'dates'].includes(options.rangeMode);
+    let messages = [];
+    let rangeError = '';
+    try { messages = filterMessagesByRange(this.collector.snapshot().messages, options); }
+    catch (error) { rangeError = error.message || String(error); }
     const attachments = messages.reduce((sum, message) => sum + (message.attachments?.length || 0), 0);
     const uniqueMedia = collectMediaReferences(messages).length;
     const textBytes = messages.reduce((sum, message) => sum + utf8Encoder.encode(message.text || '').length, 0);
@@ -142,7 +146,9 @@ export class DialogRenderer {
         : ` · ⚠ вероятно не собрано ${coverage.uncollected} CMID — можно отменить и продолжить сбор`
       : '';
     const mediaCount = uniqueMedia === attachments ? `${attachments} вложений` : `${attachments} вложений · ${uniqueMedia} уникальных файлов`;
-    this.wizard.querySelector('[data-wizard-summary]').textContent = `${messages.length} сообщений · ${mediaCount} · текст ${formatBytes(textBytes)}${options.downloadMedia ? ' · размер медиа определяется при загрузке' : ' · быстрый режим'}${warning}`;
+    const period = options.rangeMode === 'all' ? 'весь период' : options.rangeMode === 'recent' ? `последние ${Math.max(1, options.recentCount)} сообщений` : [options.dateFrom, options.dateTo].filter(Boolean).join(' — ');
+    this.wizardStartButton.disabled = Boolean(rangeError) || messages.length === 0;
+    this.wizard.querySelector('[data-wizard-summary]').textContent = rangeError || (!messages.length ? 'В выбранном периоде сообщений нет' : `${period} · ${messages.length} сообщений · ${mediaCount} · текст ${formatBytes(textBytes)}${options.downloadMedia ? ' · размер медиа определяется при загрузке' : ' · быстрый режим'}${warning}`);
   }
 
   cancelExport() {

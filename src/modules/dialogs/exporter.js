@@ -55,14 +55,7 @@ function notifyProgress(callback, detail) {
 function prepareSnapshot(snapshot, settings, incrementalFrom) {
   let messages = snapshot.messages;
   if (incrementalFrom != null) messages = messages.filter((message) => Number.isFinite(message.conversation_message_id) && message.conversation_message_id > incrementalFrom);
-  if (settings.rangeMode === 'recent') {
-    const limit = Math.max(1, Math.min(100_000, Number(settings.recentCount) || 1000));
-    messages = messages.slice(-limit);
-  } else if (settings.rangeMode === 'dates') {
-    const from = settings.dateFrom ? new Date(`${settings.dateFrom}T00:00:00`).valueOf() : -Infinity;
-    const to = settings.dateTo ? new Date(`${settings.dateTo}T23:59:59.999`).valueOf() : Infinity;
-    messages = messages.filter((message) => { const date = new Date(message.date).valueOf(); return Number.isFinite(date) && date >= from && date <= to; });
-  }
+  messages = filterMessagesByRange(messages, settings);
   const aliases = new Map();
   messages = messages.map((message) => {
     const copy = { ...message };
@@ -85,6 +78,26 @@ function prepareSnapshot(snapshot, settings, incrementalFrom) {
   });
   const coverage = analyzeCmids(messages);
   return { ...snapshot, peerId: settings.anonymize ? null : snapshot.peerId, title: settings.anonymize ? 'Обезличенный диалог' : snapshot.title, messages, incrementalFrom, stats: { count: messages.length, ...coverage } };
+}
+
+export function filterMessagesByRange(messages, settings = {}) {
+  if (settings.rangeMode === 'recent') {
+    const limit = Math.max(1, Math.min(100_000, Number(settings.recentCount) || 1000));
+    return messages.slice(-limit);
+  }
+  const usesFrom = settings.rangeMode === 'since' || settings.rangeMode === 'dates';
+  const usesTo = settings.rangeMode === 'until' || settings.rangeMode === 'dates';
+  if (!usesFrom && !usesTo) return messages;
+  if (usesFrom && !settings.dateFrom) throw new Error('Выберите начальную дату периода');
+  if (usesTo && !settings.dateTo) throw new Error('Выберите конечную дату периода');
+  const from = usesFrom ? new Date(`${settings.dateFrom}T00:00:00`).valueOf() : -Infinity;
+  const to = usesTo ? new Date(`${settings.dateTo}T23:59:59.999`).valueOf() : Infinity;
+  if ((usesFrom && !Number.isFinite(from)) || (usesTo && !Number.isFinite(to))) throw new Error('Указана некорректная дата');
+  if (from > to) throw new Error('Начальная дата должна быть раньше конечной');
+  return messages.filter((message) => {
+    const date = new Date(message.date).valueOf();
+    return Number.isFinite(date) && date >= from && date <= to;
+  });
 }
 
 async function archiveManifest(snapshot, entries, media) {
