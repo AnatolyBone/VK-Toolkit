@@ -1,5 +1,6 @@
 import { encryptBytes } from '../../core/encryption.js';
 import { analyzeCmids } from './dedupe.js';
+import { resolvePeriod, selectMessages, periodReport } from './period.js';
 
 const encoder = new TextEncoder();
 
@@ -8,7 +9,8 @@ export async function exportDialog(snapshot, { logger, settings = {}, incrementa
   throwIfAborted(signal);
   notifyProgress(onProgress, { stage: 'preparing' });
   snapshot = prepareSnapshot(snapshot, settings, incrementalFrom);
-  if (!snapshot.messages.length) throw new Error(incrementalFrom == null ? 'Нет сообщений для экспорта' : 'Новых сообщений после прошлого экспорта нет');
+  // Empty date periods still produce a valid archive and coverage report.
+  if (!snapshot.messages.length && incrementalFrom != null) notifyProgress(onProgress,{stage:'preparing',messages:0});
   const folder = 'VK Dialog Export/';
   const dialog = snapshot.messages.map(publicMessage);
   const analysis = dialog.map(({ date, author, text, reply, forwarded, reactions, service }) => ({ date, author, text, type: service ? 'service' : 'message', reply, forwarded, reactions, service }));
@@ -37,6 +39,7 @@ export async function exportDialog(snapshot, { logger, settings = {}, incrementa
   const encrypted = Boolean(settings.encrypt);
   if (encrypted) notifyProgress(onProgress, { stage: 'encrypting', bytes: zip.length });
   const output = encrypted ? await encryptBytes(zip, password) : zip;
+  throwIfAborted(signal);
   notifyProgress(onProgress, { stage: 'downloading', bytes: output.length });
   const blob = new Blob([output], { type: encrypted ? 'application/octet-stream' : 'application/zip' });
   const url = URL.createObjectURL(blob);
@@ -44,7 +47,7 @@ export async function exportDialog(snapshot, { logger, settings = {}, incrementa
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
   const durationMs = Math.round(performance.now() - startedAt);
-  notifyProgress(onProgress, { stage: 'complete', bytes: output.length, messages: snapshot.messages.length, downloaded: media.downloaded, failed: media.unavailable.length, retries: media.retries || 0, total: media.discovered, durationMs });
+  notifyProgress(onProgress, { stage: 'complete', termination:snapshot.collection?.termination, newestSettled:snapshot.collection?.newestSettled, excludedWithoutDate:snapshot.period?.excludedWithoutDate || 0, bytes: output.length, messages: snapshot.messages.length, downloaded: media.downloaded, failed: media.unavailable.length, retries: media.retries || 0, total: media.discovered, durationMs });
   return { count: snapshot.messages.length, maxCmid: snapshot.stats.max, bytes: output.length, media, durationMs };
 }
 
@@ -52,13 +55,17 @@ function notifyProgress(callback, detail) {
   try { callback?.(detail); } catch { /* UI progress must not interrupt an export. */ }
 }
 
-function prepareSnapshot(snapshot, settings, incrementalFrom) {
+export function prepareSnapshot(snapshot, settings, incrementalFrom) {
+  const scope = settings.resolvedPeriod || resolvePeriod(settings);
   let messages = snapshot.messages;
   if (incrementalFrom != null) messages = messages.filter((message) => Number.isFinite(message.conversation_message_id) && message.conversation_message_id > incrementalFrom);
-  messages = filterMessagesByRange(messages, settings);
+  messages = selectMessages(messages,scope);
+  const period = periodReport(snapshot.messages,messages,scope);
+  period.incrementalFrom = incrementalFrom;
   const aliases = new Map();
   messages = messages.map((message) => {
     const copy = { ...message };
+    if (copy.dateVerified === false) copy.date = '';
     if (settings.anonymize) {
       const identity = copy.author || String(copy.peer_id || 'unknown');
       if (!aliases.has(identity)) aliases.set(identity, `Участник ${aliases.size + 1}`);
@@ -77,27 +84,11 @@ function prepareSnapshot(snapshot, settings, incrementalFrom) {
     return copy;
   });
   const coverage = analyzeCmids(messages);
-  return { ...snapshot, peerId: settings.anonymize ? null : snapshot.peerId, title: settings.anonymize ? 'Обезличенный диалог' : snapshot.title, messages, incrementalFrom, stats: { count: messages.length, ...coverage } };
+  return { ...snapshot, peerId: settings.anonymize ? null : snapshot.peerId, title: settings.anonymize ? 'Обезличенный диалог' : snapshot.title, messages, incrementalFrom, period, stats: { count: messages.length, ...coverage } };
 }
 
 export function filterMessagesByRange(messages, settings = {}) {
-  if (settings.rangeMode === 'recent') {
-    const limit = Math.max(1, Math.min(100_000, Number(settings.recentCount) || 1000));
-    return messages.slice(-limit);
-  }
-  const usesFrom = settings.rangeMode === 'since' || settings.rangeMode === 'dates';
-  const usesTo = settings.rangeMode === 'until' || settings.rangeMode === 'dates';
-  if (!usesFrom && !usesTo) return messages;
-  if (usesFrom && !settings.dateFrom) throw new Error('Выберите начальную дату периода');
-  if (usesTo && !settings.dateTo) throw new Error('Выберите конечную дату периода');
-  const from = usesFrom ? new Date(`${settings.dateFrom}T00:00:00`).valueOf() : -Infinity;
-  const to = usesTo ? new Date(`${settings.dateTo}T23:59:59.999`).valueOf() : Infinity;
-  if ((usesFrom && !Number.isFinite(from)) || (usesTo && !Number.isFinite(to))) throw new Error('Указана некорректная дата');
-  if (from > to) throw new Error('Начальная дата должна быть раньше конечной');
-  return messages.filter((message) => {
-    const date = new Date(message.date).valueOf();
-    return Number.isFinite(date) && date >= from && date <= to;
-  });
+  return selectMessages(messages,settings.resolvedPeriod || resolvePeriod(settings));
 }
 
 async function archiveManifest(snapshot, entries, media) {
@@ -112,12 +103,20 @@ async function archiveManifest(snapshot, entries, media) {
     files.push({ path: entry.name.replace(/^VK Dialog Export\//, ''), bytes: data.length, sha256: await sha256(data) });
   }
   return {
-    schemaVersion: 5,
+    schemaVersion: 6,
     generator: { name: 'VK Toolkit', version: chrome.runtime.getManifest().version },
     exportedAt: new Date().toISOString(),
     peerId: snapshot.peerId,
     dialogTitle: snapshot.title || '',
     incrementalFrom: snapshot.incrementalFrom,
+    requestedPeriod: snapshot.period,
+    collection: {
+      termination:snapshot.collection?.termination || null,
+      historyStartReached:Boolean(snapshot.collection?.reachedStart),
+      newestSettled:Boolean(snapshot.collection?.newestSettled),
+      steps:snapshot.collection?.iteration || 0,
+      verifiedFromServer:false
+    },
     messages: {
       count: snapshot.stats.count,
       cmid: {
@@ -136,7 +135,7 @@ async function archiveManifest(snapshot, entries, media) {
       sources,
     },
     media,
-    note: 'CMID is not guaranteed to be continuous. When the beginning of VK history is reached, absent ranges are classified as unavailable rather than uncollected.',
+    note: 'CMID is not guaranteed continuous. History start and newest are inferred from the VK UI, not confirmed by the server; missing or deleted messages and unavailable media cannot be guaranteed.',
     files,
   };
 }
@@ -149,8 +148,10 @@ export function asVerifier(manifest) {
 export function archiveFileName(snapshot) {
   const title = sanitizeFilePart(snapshot.title) || 'Диалог';
   const peer = snapshot.peerId ?? 'unknown';
-  const date = new Date().toISOString().slice(0, 10);
-  return `VK Dialog - ${title} - ${peer} - ${date}.zip`;
+  const stamp = new Date().toISOString().replace(/[:.]/g,'-');
+  const range = snapshot.period;
+  const scopeTag = range?.dateFrom || range?.dateTo ? `${range.dateFrom || 'begin'}_to_${range.dateTo || 'now'}` : range?.mode === 'recent' ? `last-${range.recentCount}` : range?.mode || 'all';
+  return `VK Dialog - ${title} - ${peer} - ${scopeTag} - ${stamp}.zip`;
 }
 
 function sanitizeFilePart(value) {
@@ -188,6 +189,8 @@ function buildDiagnostics(snapshot, messages, media) {
   for (const message of snapshot.messages) sources[message.source || 'unknown'] = (sources[message.source || 'unknown'] || 0) + 1;
   return {
     generatedAt: new Date().toISOString(),
+    requestedPeriod:snapshot.period,
+    collection:snapshot.collection,
     messages: messages.length,
     sources,
     context: {
@@ -431,3 +434,4 @@ function header(signature, values) {
 }
 const CRC_TABLE = Array.from({ length: 256 }, (_, number) => { let crc = number; for (let bit = 0; bit < 8; bit++) crc = (crc & 1) ? 0xedb88320 ^ (crc >>> 1) : crc >>> 1; return crc >>> 0; });
 function crc32(data) { let crc = 0xffffffff; for (const byte of data) crc = CRC_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8); return (crc ^ 0xffffffff) >>> 0; }
+

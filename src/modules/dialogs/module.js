@@ -4,12 +4,14 @@ import { exportDialog } from './exporter.js';
 import { DialogRenderer } from './renderer.js';
 import { getPeerId, isMessagesPage } from './parser.js';
 
+import { resolvePeriod } from './period.js';
+
 let state = null;
 
 export default {
   id: 'dialogs',
   name: 'Экспорт переписок',
-  version: '1.0.0',
+  version: '1.1.0',
   enabledByDefault: true,
 
   init(ctx) {
@@ -21,22 +23,35 @@ export default {
       if (exportInProgress) throw new Error('Экспорт уже выполняется');
       exportInProgress = true;
       try {
-      const savedSettings = await ctx.storage.get('dialogs', { incremental: false, anonymize: false, includeAttachments: true, downloadMedia: true, encrypt: false });
-      const settings = { ...savedSettings, ...overrides };
-      let password = '';
-      if (settings.encrypt) {
-        password = window.prompt('Придумайте пароль для этого архива .vkt.\n\nVK Toolkit не сохраняет пароль — он понадобится вам при расшифровке:') || '';
-        if (!password) throw new Error('Шифрование отменено: пароль не задан');
-        const confirmation = window.prompt('Повторите придуманный пароль для проверки:') || '';
-        if (password !== confirmation) throw new Error('Пароли не совпадают');
-      }
-      const snapshot = collector.snapshot();
-      const local = await chrome.storage.local.get('dialogArchiveState');
-      const previous = local.dialogArchiveState?.[snapshot.peerId] || {};
-      const result = await exportDialog(snapshot, { logger, settings, password, onProgress, signal, incrementalFrom: settings.incremental ? previous.lastCmid : null });
-      if (result.maxCmid != null) {
-        await chrome.storage.local.set({ dialogArchiveState: { ...(local.dialogArchiveState || {}), [snapshot.peerId]: { lastCmid: result.maxCmid, exportedAt: new Date().toISOString(), title: snapshot.title } } });
-      }
+        const savedSettings = await ctx.storage.get('dialogs', { incremental: false, anonymize: false, includeAttachments: true, downloadMedia: true, encrypt: false });
+        const settings = { ...savedSettings, ...overrides };
+        const scope = resolvePeriod(settings);
+        // A date-limited archive must not update or be truncated by the
+        // incremental checkpoint. The wizard explicitly selects incremental.
+        settings.incremental = scope.mode === 'incremental';
+        settings.resolvedPeriod = scope;
+        const peer = getPeerId();
+        if (peer == null) throw new Error('Откройте диалог VK');
+        let password = '';
+        if (settings.encrypt) {
+          password = window.prompt('Придумайте пароль для этого архива .vkt. Он понадобится для расшифровки:') || '';
+          if (!password) throw new Error('Шифрование отменено: пароль не задан');
+          const confirmation = window.prompt('Повторите пароль:') || '';
+          if (password !== confirmation) throw new Error('Пароли не совпадают');
+        }
+        const snapshot = await collector.collectForExport(scope,{signal,onProgress});
+        if (signal?.aborted || peer !== getPeerId() || snapshot.peerId !== peer || snapshot.collection.cancelled) {
+          const error = new Error('Экспорт отменён или открыт другой диалог'); error.name='AbortError'; throw error;
+        }
+        const local = await chrome.storage.local.get('dialogArchiveState');
+        const previous = local.dialogArchiveState?.[snapshot.peerId] || {};
+        const result = await exportDialog(snapshot, { logger, settings, password, onProgress, signal, incrementalFrom: settings.incremental ? previous.lastCmid : null });
+        if (result.maxCmid != null && ['all','incremental'].includes(scope.mode) && snapshot.collection.reachedStart && snapshot.collection.newestSettled) {
+          // Re-read before writing to preserve updates from other tabs.
+          const current = (await chrome.storage.local.get('dialogArchiveState')).dialogArchiveState || {};
+          const lastCmid = Math.max(current[snapshot.peerId]?.lastCmid || 0,result.maxCmid);
+          await chrome.storage.local.set({ dialogArchiveState: { ...current, [snapshot.peerId]: { lastCmid, exportedAt: new Date().toISOString(), title: snapshot.title } } });
+        }
       } finally { exportInProgress = false; }
     };
     const renderer = new DialogRenderer({
@@ -57,7 +72,7 @@ export default {
         renderer.setExportOptions(changes.dialogs.newValue || {});
       }
     };
-    const refresh = () => renderer.setVisible(isMessagesPage() && Boolean(getPeerId()));
+    const refresh = () => { collector.syncPeer(); renderer.setVisible(isMessagesPage() && Boolean(getPeerId())); };
 
     network.start();
     collector.start();
@@ -84,3 +99,4 @@ export default {
     state = null;
   },
 };
+

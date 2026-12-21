@@ -1,22 +1,35 @@
+import { messageTime } from './period.js';
+
 export function messageKey(message) {
   if (message.conversation_message_id != null) return `cmid:${message.conversation_message_id}`;
+  if (message.id != null) return `id:${message.id}`;
   return `fallback:${message.peer_id || ''}:${message.date || ''}:${message.text || ''}`;
 }
 
 export class MessageStore {
-  constructor() { this.messages = new Map(); }
-  clear() { this.messages.clear(); }
+  constructor() { this.messages = new Map(); this.fallbackKeys = new Set(); }
+  clear() { this.messages.clear(); this.fallbackKeys.clear(); }
   add(message) {
     const key = messageKey(message);
     const previous = this.messages.get(key);
     if (message.conversation_message_id != null) {
       const fallback = this.findFallback(message);
-      if (fallback) this.messages.delete(fallback[0]);
+      if (fallback) { this.messages.delete(fallback[0]); this.fallbackKeys.delete(fallback[0]); }
     } else if (this.hasNetworkEquivalent(message)) {
       return false;
     }
-    if (!previous || (previous.source !== 'network' && message.source === 'network')) this.messages.set(key, { ...previous, ...message });
-    return !previous && !this.findFallback(message);
+    if (!previous) { this.messages.set(key,message); if (message.conversation_message_id==null) this.fallbackKeys.add(key); return true; }
+    const preferred = previous.source === 'network' && message.source !== 'network' ? previous : message.source === 'network' && previous.source !== 'network' ? message : previous;
+    const other = preferred === previous ? message : previous;
+    const merged = {...other,...preferred};
+    if (messageTime(preferred)!=null) merged.dateVerified=true;
+    if (messageTime(preferred)==null && messageTime(other)!=null) {
+      merged.date=other.date; merged.dateVerified=other.dateVerified !== false;
+    }
+    if (!merged.attachments?.length && other.attachments?.length) merged.attachments=other.attachments;
+    if (JSON.stringify(previous)===JSON.stringify(merged)) return false;
+    this.messages.set(key,merged);
+    return true;
   }
   addMany(messages) { return messages.reduce((count, message) => count + Number(this.add(message)), 0); }
   values() {
@@ -28,7 +41,8 @@ export class MessageStore {
 
   findFallback(message) {
     if (message.conversation_message_id == null) return null;
-    return [...this.messages].find(([, item]) => item.conversation_message_id == null && equivalentContent(item, message)) || null;
+    for(const key of this.fallbackKeys) {const item=this.messages.get(key);if(item&&equivalentContent(item,message))return [key,item];}
+    return null;
   }
   hasNetworkEquivalent(message) {
     return [...this.messages.values()].some((item) => item.conversation_message_id != null && equivalentContent(item, message));
@@ -57,8 +71,9 @@ export function analyzeCmids(messages, unloadedThreshold = 20) {
 function equivalentContent(left, right) {
   if (Number(left.peer_id) !== Number(right.peer_id)) return false;
   if (normalizeText(left.text) !== normalizeText(right.text)) return false;
-  const leftMinute = String(left.date || '').slice(0, 16);
-  const rightMinute = String(right.date || '').slice(0, 16);
-  return !leftMinute || !rightMinute || leftMinute === rightMinute || !left.conversation_message_id || !right.conversation_message_id;
+  if (left.id != null && right.id != null) return Number(left.id) === Number(right.id);
+  const leftTime=messageTime(left), rightTime=messageTime(right);
+  return leftTime!=null && rightTime!=null && Math.floor(leftTime/60000)===Math.floor(rightTime/60000) && Boolean(left.text || right.text);
 }
 function normalizeText(value) { return String(value || '').replace(/\s+/g, ' ').trim(); }
+

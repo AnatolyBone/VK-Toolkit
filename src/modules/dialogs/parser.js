@@ -47,6 +47,8 @@ export function findMessageContainer() {
   const first = document.querySelector(MESSAGE_SELECTORS);
   const messageScrollable = first && closestScrollable(first);
   if (messageScrollable) return messageScrollable;
+  // A short conversation may fit entirely in its designated viewport.
+  if (explicit && explicit.clientHeight > 0) return closestScrollable(explicit, true) || explicit;
 
   const candidates = [...document.querySelectorAll('main,section,div')]
     .filter(isScrollable)
@@ -57,10 +59,10 @@ export function findMessageContainer() {
   return candidates[0]?.element || (isScrollable(document.scrollingElement) ? document.scrollingElement : null);
 }
 
-function closestScrollable(element) {
+function closestScrollable(element, allowShort = false) {
   let node = element;
   while (node && node !== document.body) {
-    if (isScrollable(node)) return node;
+    if (isScrollable(node) || (allowShort && node.clientHeight > 0 && /(auto|scroll|overlay)/.test(getComputedStyle(node).overflowY))) return node;
     node = node.parentElement;
   }
   return null;
@@ -86,6 +88,15 @@ export function parseDomMessages(root = document) {
   return nodes.map(parseDomMessage).filter(Boolean);
 }
 
+export function parseVisibleDomMessages(container) {
+  const bounds = container === document.scrollingElement ? {top:0,bottom:innerHeight} : container.getBoundingClientRect();
+  const nodes = [...container.querySelectorAll(MESSAGE_SELECTORS)].filter(el => {
+    const rect = el.getBoundingClientRect();
+    return rect.height > 0 && rect.bottom > bounds.top && rect.top < bounds.bottom;
+  });
+  return nodes.map(parseDomMessage).filter(Boolean);
+}
+
 export function parseDomMessage(element) {
   const cmid = numberFrom(element.dataset.cmid || element.dataset.conversationMessageId || element.getAttribute('data-cmid'));
   const id = numberFrom(element.dataset.msgid || element.dataset.messageId || element.getAttribute('data-msgid'));
@@ -93,8 +104,9 @@ export function parseDomMessage(element) {
   const textNode = element.querySelector('.MessageText, .ConvoMessageWithoutBubble__text, [class*="message__text"], .im-mess--text, [data-testid="message-text"]');
   const authorNode = element.querySelector('.ConvoMessageHeader__authorLink, [class*="author"], .im-mess-stack--pname, [data-testid="message-author"]');
   const dateNode = element.querySelector('time, .ConvoMessageInfoWithoutBubbles__date');
-  const time = dateNode?.dateTime || dateNode?.getAttribute('datetime') || normalizeVisibleDate(dateNode?.textContent);
-  const timestamp = numberFrom(element.dataset.date || element.dataset.timestamp);
+  // A bare HH:MM is not a date. Older versions treated it as today,
+  // which silently corrupted date-filtered archives of historical messages.
+  const time = [element.dataset.timestamp,element.dataset.date,dateNode?.dateTime,dateNode?.getAttribute('datetime'),dateNode?.getAttribute('title'),dateNode?.textContent].map(parseMessageDate).find(Boolean) || '';
   const attachments = [...element.querySelectorAll([
     '[class*="Attachment"] a[href]', '[class*="Attachment"] img[src]', '[class*="Attachment"] video[src]', '[class*="Attachment"] audio[src]',
     '[class*="MediaGrid"] a[href]', '[class*="MediaGrid"] img[src]', '[class*="Photo"] img[src]',
@@ -103,7 +115,7 @@ export function parseDomMessage(element) {
     .map((node) => node.href || node.currentSrc || node.src).filter(Boolean);
   const text = (textNode || element).textContent?.trim() || '';
   if (!cmid && !id && !text) return null;
-  return normalizeMessage({ id, conversation_message_id: cmid, peer_id: peerId, date: time || timestamp, author: authorNode?.textContent?.trim(), text, attachments }, 'dom');
+  return normalizeMessage({ id, conversation_message_id: cmid, peer_id: peerId, date: time, dateVerified:Boolean(time), author: authorNode?.textContent?.trim(), text, attachments }, 'dom');
 }
 
 export function parseNetworkPayload(payload) {
@@ -127,19 +139,20 @@ export function parseNetworkPayload(payload) {
       reactions: normalizeReactions(value.reactions),
       service: normalizeService(value.action),
     }, 'network'));
-  });
+  }, '', new Set(['reply_message','replyMessage','fwd_messages','fwdMessages']));
   return found;
 }
 
 export function normalizeMessage(message, source = 'unknown') {
   const rawDate = message.date;
-  const parsedDate = typeof rawDate === 'number' ? new Date(rawDate * (rawDate < 1e12 ? 1000 : 1)) : new Date(rawDate || NaN);
-  const date = Number.isNaN(parsedDate.valueOf()) ? String(rawDate || '') : parsedDate.toISOString();
+  const date = parseMessageDate(rawDate);
+  const parsedDate = new Date(date || NaN);
   return {
     id: numberFrom(message.id),
     conversation_message_id: numberFrom(message.conversation_message_id),
     peer_id: numberFrom(message.peer_id),
     date,
+    dateVerified: message.dateVerified !== false && !Number.isNaN(parsedDate.valueOf()),
     author: String(message.author || ''),
     text: String(message.text || '').trim(),
     attachments: Array.isArray(message.attachments) ? message.attachments : [],
@@ -197,10 +210,10 @@ function buildProfiles(data) {
   return profiles;
 }
 
-function walk(value, visitor, key = '') {
+function walk(value, visitor, key = '', skip = new Set()) {
   visitor(value, key);
   if (!value || typeof value !== 'object') return;
-  for (const [childKey, child] of Object.entries(value)) walk(child, visitor, childKey);
+  for (const [childKey, child] of Object.entries(value)) if (!skip.has(childKey)) walk(child, visitor, childKey, skip);
 }
 
 function numberFrom(value) {
@@ -209,10 +222,33 @@ function numberFrom(value) {
   return Number.isFinite(number) ? number : null;
 }
 
-function normalizeVisibleDate(value) {
-  const text = String(value || '').trim();
-  if (!/^\d{1,2}:\d{2}$/.test(text)) return text;
-  const [hours, minutes] = text.split(':').map(Number);
-  const date = new Date(); date.setHours(hours, minutes, 0, 0);
-  return date.toISOString();
+// Accept only full calendar dates/ISO timestamps and Unix epochs, never a
+// time-only label. VK network dates normally arrive as Unix seconds.
+export function parseMessageDate(value) {
+  if (value == null || value === '') return '';
+  const raw=String(value).trim();
+  let time=NaN;
+  if (/^\d{10}$/.test(raw)) time=Number(raw)*1000;
+  else if (/^\d{13}$/.test(raw)) time=Number(raw);
+  else if (/^\d{4}-\d{2}-\d{2}(?:T|\s|$)/.test(raw)) {
+    const [y,m,d]=raw.slice(0,10).split('-').map(Number);
+    const day=new Date(y,m-1,d);
+    if(day.getFullYear()!==y||day.getMonth()!==m-1||day.getDate()!==d)return '';
+    time=raw.length===10?day.getTime():Date.parse(raw);
+  } else {
+    const months=['января','февраля','марта','апреля','мая','июня','июля','августа','сентября','октября','ноября','декабря'];
+    const russian=raw.toLowerCase().match(/^(\d{1,2}) +([а-яё]+) +(\d{4})(?: г\.?)?(?:[ ,]+(?:в +)?(\d{1,2}):(\d{2}))?$/u);
+    if(russian && months.includes(russian[2])) {
+      const [,d,m,y,h='0',min='0']=russian;
+      const month=months.indexOf(m);const date=new Date(+y,month,+d,+h,+min);
+      if(date.getFullYear()===+y&&date.getMonth()===month&&date.getDate()===+d&&+h<24&&+min<60) return date.toISOString();
+    }
+    const match=raw.match(/^(\d{1,2})[./](\d{1,2})[./](\d{4})(?:[ ,]+(\d{1,2}):(\d{2}))?$/);
+    if(match) {
+      const [,d,m,y,h='0',min='0']=match;
+      const date=new Date(+y,+m-1,+d,+h,+min);
+      if(date.getFullYear()===+y&&date.getMonth()===+m-1&&date.getDate()===+d&&+h<24&&+min<60) time=date.getTime();
+    }
+  }
+  return Number.isFinite(time)?new Date(time).toISOString():'';
 }

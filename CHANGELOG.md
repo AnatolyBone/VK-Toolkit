@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.13.0
+
+### Added
+
+- Presets: today, yesterday, last 7/30/90 calendar days, this/previous month, this year, and a custom date interval with either boundary optional.
+- One-click export automatically collects history from the newest available messages through the selected period or the beginning of the conversation; separate manual collection is no longer required.
+- Explicit cached-only and incremental modes; ZIP filename includes selected period.
+- Requested and actual date coverage, unknown-date exclusions, collection termination and UI-derived newest/start status in archive manifest (schema 6) and diagnostics. Empty date ranges still produce an archive with a report.
+- Dependency-free tests for period boundaries, virtualized history traversal, selection, media filtering and ZIP SHA-256 integrity.
+
+### Fixed
+
+- Date inputs include the whole final day using local calendar boundaries (including DST), and stale date fields do not affect whole-history exports.
+- Upward collection moves by overlapping viewports instead of jumping to the top, and stops on a date only when the visible window crosses it; cached old messages cannot trigger premature termination.
+- Bare HH:MM DOM labels no longer receive today’s date. Legacy cached DOM dates must be re-observed, and network updates recover known timestamps. Nested replies/forwarded messages are not emitted as independent history rows.
+- Partial/date-limited exports do not advance the incremental checkpoint. A changed chat cancels collection.
+
+
 ## 0.12.0
 
 ### Added
@@ -284,3 +302,4 @@
 ## 0.1.0
 
 - Initial VK Toolkit release.
+
