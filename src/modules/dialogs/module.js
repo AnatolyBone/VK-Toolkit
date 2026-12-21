@@ -5,6 +5,7 @@ import { DialogRenderer } from './renderer.js';
 import { getPeerId, isMessagesPage } from './parser.js';
 
 import { resolvePeriod } from './period.js';
+import { createDialogMessageHandler } from './popupBridge.js';
 
 let state = null;
 
@@ -23,6 +24,7 @@ export default {
       if (exportInProgress) throw new Error('Экспорт уже выполняется');
       exportInProgress = true;
       try {
+        const peer = getPeerId();
         const savedSettings = await ctx.storage.get('dialogs', { incremental: false, anonymize: false, includeAttachments: true, downloadMedia: true, encrypt: false });
         const settings = { ...savedSettings, ...overrides };
         const scope = resolvePeriod(settings);
@@ -30,8 +32,7 @@ export default {
         // incremental checkpoint. The wizard explicitly selects incremental.
         settings.incremental = scope.mode === 'incremental';
         settings.resolvedPeriod = scope;
-        const peer = getPeerId();
-        if (peer == null) throw new Error('Откройте диалог VK');
+        if (peer == null || peer !== getPeerId()) throw new Error('Откройте диалог VK');
         let password = '';
         if (settings.encrypt) {
           password = window.prompt('Придумайте пароль для этого архива .vkt. Он понадобится для расшифровки:') || '';
@@ -39,6 +40,7 @@ export default {
           const confirmation = window.prompt('Повторите пароль:') || '';
           if (password !== confirmation) throw new Error('Пароли не совпадают');
         }
+        if (signal?.aborted || peer !== getPeerId()) { const error=new Error('Диалог изменился или экспорт отменён');error.name='AbortError';throw error; }
         const snapshot = await collector.collectForExport(scope,{signal,onProgress});
         if (signal?.aborted || peer !== getPeerId() || snapshot.peerId !== peer || snapshot.collection.cancelled) {
           const error = new Error('Экспорт отменён или открыт другой диалог'); error.name='AbortError'; throw error;
@@ -74,16 +76,18 @@ export default {
     };
     const refresh = () => { collector.syncPeer(); renderer.setVisible(isMessagesPage() && Boolean(getPeerId())); };
 
+    const onMessage=createDialogMessageHandler({extensionId:chrome.runtime.id,collector,renderer,readPeer:getPeerId,isMessagesPage,refresh});
     network.start();
     collector.start();
     renderer.mount();
     updateExportFormat();
     chrome.storage.onChanged.addListener(onStorageChange);
+    chrome.runtime.onMessage.addListener(onMessage);
     refresh();
     const refreshTimer = setInterval(refresh, 1000);
     window.addEventListener('popstate', refresh);
     window.addEventListener('hashchange', refresh);
-    state = { collector, network, renderer, refresh, refreshTimer, onStorageChange };
+    state = { collector, network, renderer, refresh, refreshTimer, onStorageChange, onMessage };
     logger.info('Initialized');
   },
 
@@ -93,6 +97,7 @@ export default {
     state.collector.stop();
     state.renderer.unmount();
     chrome.storage.onChanged.removeListener(state.onStorageChange);
+    chrome.runtime.onMessage.removeListener(state.onMessage);
     window.removeEventListener('popstate', state.refresh);
     window.removeEventListener('hashchange', state.refresh);
     clearInterval(state.refreshTimer);

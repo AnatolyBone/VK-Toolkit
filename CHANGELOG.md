@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.1
+
+### Fixed
+
+- The export period selector is always visible directly in the VK conversation panel. Removed the hidden wizard and renamed the primary download action.
+- Custom date fields are editable immediately when the corresponding option is selected. The panel controls are isolated in Shadow DOM to prevent VK CSS from hiding or restyling the form.
+- Added the same period selector and a direct ZIP/VKT start/stop control in the toolbar popup, with an explicit active-dialog status and refresh guidance.
+- Both entry points share period validation and the same export lock; a stale popup cannot start export in a different dialog.
+- Added UI control and popup-to-content routing tests.
+
 ## 0.13.0
 
 ### Added

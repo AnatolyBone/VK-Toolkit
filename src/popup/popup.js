@@ -1,3 +1,7 @@
+import {PeriodControls,periodFieldsMarkup} from '../modules/dialogs/periodControls.js';
+import {resolvePeriod} from '../modules/dialogs/period.js';
+import {activeDialog,dialogCommand} from './dialogClient.js';
+
 const defaults = {
   modules: { dialogs: true, debug: true, photos: true, ui: true },
   dialogs: { incremental: false, anonymize: false, includeAttachments: true, downloadMedia: true, encrypt: false },
@@ -7,12 +11,87 @@ const defaults = {
 const form = document.querySelector('#settings');
 const status = document.querySelector('#status');
 
-init().catch(showError);
+const periodRoot=document.querySelector('#periodControls');
+periodRoot.innerHTML=periodFieldsMarkup();
+const activeLabel=document.querySelector('#activeDialog');
+const exportStatus=document.querySelector('#exportStatus');
+const startButton=document.querySelector('#startExport');
+const cancelButton=document.querySelector('#cancelExport');
+let periodControls,currentDialog=null,ready=false,busy=false,polling=false,commandGeneration=0;
+periodControls=new PeriodControls(periodRoot,()=>renderExportState());
+
+function setExportStatus(text,type=''){
+  exportStatus.textContent=text;
+  exportStatus.className='dialog-status '+type;
+}
+function renderExportState(){
+  if(!periodControls)return;
+  let valid=true;try{resolvePeriod(periodControls.getOptions());}catch{valid=false;}
+  const running=Boolean(currentDialog?.exporting||currentDialog?.collecting);
+  const enabled=Boolean(form.elements['module.dialogs'].checked);
+  startButton.disabled=!ready||!enabled||!currentDialog||busy||running||!valid;
+  startButton.textContent=form.elements['dialogs.encrypt'].checked?'Скачать VKT':'Скачать ZIP';
+  cancelButton.hidden=!running;
+  cancelButton.disabled=busy;
+  periodControls.setDisabled(busy||running);
+}
+async function refreshDialog(){
+  if(polling||busy)return;
+  polling=true;
+  const generation=commandGeneration;
+  try{
+    const next=await activeDialog(chrome.tabs);
+    if(generation!==commandGeneration)return;
+    currentDialog=next;
+    activeLabel.textContent=currentDialog.title+' · собрано '+currentDialog.count+' сообщений'+(currentDialog.exporting?' · экспорт выполняется':currentDialog.collecting?' · идёт сбор':'');
+    activeLabel.className='dialog-status';
+  }catch(error){
+    if(generation!==commandGeneration)return;
+    currentDialog=null;
+    activeLabel.textContent=error.message||String(error);
+    activeLabel.className='dialog-status error';
+  }finally{polling=false;renderExportState();}
+}
+startButton.addEventListener('click',async()=>{
+  if(startButton.disabled)return;
+  const expected=currentDialog;
+  const options={...periodControls.getOptions(),downloadMedia:form.elements['dialogs.downloadMedia'].checked,encrypt:form.elements['dialogs.encrypt'].checked};
+  commandGeneration++;busy=true;renderExportState();setExportStatus('Запускаем экспорт…');
+  try{
+    resolvePeriod(options);
+    if(!await saveSettings(''))throw new Error('Не удалось сохранить параметры');
+    await dialogCommand(chrome.tabs,expected,options);
+    setExportStatus('Экспорт запущен. Прогресс и остановка доступны в панели на странице VK.','ok');
+    if(currentDialog)currentDialog={...currentDialog,exporting:true};
+    // Close the popup if the tab needs the password prompt.
+    if(options.encrypt)window.close();
+  }catch(error){setExportStatus(error.message||String(error),'error');}
+  finally{busy=false;renderExportState();refreshDialog();}
+});
+cancelButton.addEventListener('click',async()=>{
+  if(cancelButton.disabled)return;
+  commandGeneration++;busy=true;renderExportState();
+  try{await dialogCommand(chrome.tabs,currentDialog,null,true);setExportStatus('Останавливаем…');}
+  catch(error){setExportStatus(error.message||String(error),'error');}
+  finally{busy=false;renderExportState();refreshDialog();}
+});
+init().then(()=>{
+  ready=true;
+  periodControls.setDefault(form.elements['dialogs.incremental'].checked?'incremental':'all');
+  renderExportState();refreshDialog();
+}).catch(showError);
+setInterval(refreshDialog,1200);
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
   await saveSettings('Настройки сохранены');
 });
-form.addEventListener('change', () => saveSettings('Сохранено автоматически'));
+form.addEventListener('change', event => {
+  if(!event.target.name)return;
+  if(event.target.name==='dialogs.incremental')periodControls.setDefault(event.target.checked?'incremental':'all');
+  renderExportState();
+  saveSettings('Сохранено автоматически');
+  if(event.target.name==='module.dialogs')setTimeout(refreshDialog,300);
+});
 
 async function saveSettings(message) {
   const data = new FormData(form);
@@ -28,8 +107,9 @@ async function saveSettings(message) {
     await chrome.storage.sync.set(settings);
     status.style.color = '#72ca84'; status.textContent = message;
     setTimeout(() => { status.textContent = ''; }, 1600);
+    return true;
   }
-  catch (error) { showError(error); }
+  catch (error) { showError(error); return false; }
 }
 document.querySelector('#resetArchives').addEventListener('click', async () => {
   const saved = await chrome.storage.local.get(null);
