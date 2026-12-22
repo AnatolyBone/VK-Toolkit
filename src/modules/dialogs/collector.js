@@ -2,14 +2,16 @@ import { MessageStore, messageKey } from './dedupe.js';
 import { findMessageContainer, historyLoading, getDialogTitle, getPeerId, parseDomMessages, parseVisibleDomMessages, parseNetworkPayload } from './parser.js';
 
 import { contains, resolvePeriod, recoverCalendarDays } from './period.js';
+import { collectBatches } from './batchHistory.js';
 import { walkHistory } from './history.js';
 import {SessionPersistence,validCachedMessages,SAVE_INTERVAL_MS,SAVE_ERROR_BACKOFF_MS} from './sessionPersistence.js';
 
-const idleCollection = () => ({ active:false,paused:false,cancelled:false,reachedStart:false,iteration:0,unchanged:0,status:'idle',termination:null,newestSettled:false,verifiedFromServer:false });
+const idleCollection = () => ({ active:false,paused:false,cancelled:false,reachedStart:false,iteration:0,unchanged:0,status:'idle',termination:null,newestSettled:false,verifiedFromServer:false,method:null,fallbackReason:null,serverTotal:null,serverFetched:null,coverageVerified:false,count:0,total:null,selected:0,phase:null,oldestVisibleDate:null,unverifiedGaps:0 });
 
 export class DialogCollector {
-  constructor({ logger, events, lifecycle, persistence }) {
+  constructor({ logger, events, lifecycle, persistence, historyPage }) {
     this.logger = logger;
+    this.historyPage=historyPage;
     this.events = events;
     this.lifecycle=lifecycle;
     this.persistence=persistence||new SessionPersistence({lifecycle});
@@ -213,7 +215,7 @@ export class DialogCollector {
     }
     if (!scope.autoCollect) {
       this.ingestDom();
-      return {...this.snapshot(),collection:{...this.collection,termination:'collected_only',cancelled:false,active:false,verifiedFromServer:false}};
+      return {...this.snapshot(),collection:{...idleCollection(),termination:'collected_only'}};
     }
     const peer = this.peerId;
     const token = ++this.runToken;
@@ -229,6 +231,34 @@ export class DialogCollector {
     let container = initialContainer;
     try {
       await check();
+      if(this.historyPage){
+        this.setCollection({method:'api',phase:'batch'});
+        onProgress?.({stage:'collecting',phase:'batch',iteration:0,count:0,selected:0});
+        try{
+          const batch=await collectBatches({
+            check,page:params=>this.historyPage(params,check),
+            wait:async ms=>{for(let left=ms;left>0;left-=200){await delay(Math.min(left,200));await check();}},
+            accept:rows=>this.add(rows),
+            progress:detail=>{this.setCollection(detail);onProgress?.({stage:'collecting',...detail});}
+          },scope,peer);
+          await check();
+          // The export uses ONLY this run's authoritative API rows, not
+          // yesterday's cache or passive DOM duplicates/deleted records.
+          const {collection}=batch;
+          const messages=scope.mode==='recent'?batch.messages.slice(0,scope.recentCount):batch.messages;
+          const current=new MessageStore();current.addMany(messages);
+          this.setCollection({...collection,status:collection.reachedStart?'complete':'period-complete',active:true});
+          await this.persistSession();await check();
+          this.setCollection({active:false});
+          return {...this.snapshot(),messages:[...messages].reverse(),stats:current.stats()};
+        }catch(error){
+          await check(); // cancellation/peer changes never start fallback
+          const allowed=['api_unavailable','api_busy','api_timeout','api_rejected','invalid_api_response','wrong_peer','missing_message_id','history_changed','unexpected_page_length','duplicate_page_items','duplicate_history_item','page_overlap_mismatch','rate_limit','temporary','peer_changed'];
+          const fallbackReason=allowed.includes(error.code)?error.code:'api_error';
+          this.setCollection({...idleCollection(),active:true,status:'collecting',mode:scope.mode,method:'dom',phase:'fallback',fallbackReason});
+          onProgress?.({stage:'collecting',phase:'fallback',iteration:0,count:0,selected:0,fallbackReason});
+        }
+      }
       this.ingestDom();
       this.requestNetworkScan();
       await delay(180);
@@ -306,7 +336,7 @@ export class DialogCollector {
       this.ingestDom(container);
       this.requestNetworkScan();
       await delay(350);await check();
-      this.setCollection({...result,unverifiedGaps:this.store.stats().uncollected,active:true,status:result.reachedStart?'complete':result.termination==='start_date_crossed'||result.termination==='recent_count_reached'?'period-complete':'stable'});
+      this.setCollection({...result,method:'dom',verifiedFromServer:false,unverifiedGaps:this.store.stats().uncollected,active:true,status:result.reachedStart?'complete':result.termination==='start_date_crossed'||result.termination==='recent_count_reached'?'period-complete':'stable'});
       await this.persistSession();
       await check();
       this.setCollection({active:false});

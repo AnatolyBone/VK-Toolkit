@@ -14,12 +14,12 @@ let state = null;
 export default {
   id: 'dialogs',
   name: 'Экспорт переписок',
-  version: '1.1.0',
+  version: '1.2.0',
   enabledByDefault: true,
 
   init(ctx) {
     const logger = ctx.logger.child('dialogs');
-    const collector = new DialogCollector({ logger, events: ctx.events, lifecycle:ctx.lifecycle });
+    const collector = new DialogCollector({ logger, events: ctx.events, lifecycle:ctx.lifecycle,historyPage:(params,check)=>network.historyPage(params,check) });
     const network = new DialogNetwork((payload) => collector.ingestNetwork(payload), logger);
     let exportInProgress = false;
     const exportCurrent = async (onProgress, signal, overrides = {}) => {
@@ -51,7 +51,7 @@ export default {
         // Non-incremental exports don't depend on checkpoint storage reads.
         const previous=settings.incremental?await collector.persistence.checkpoint(snapshot.peerId,snapshot.generation):{};
         const result = await exportDialog(snapshot, { logger, settings, password, onProgress, signal, incrementalFrom: settings.incremental ? previous.lastCmid : null });
-        if (result.maxCmid != null && ['all','incremental'].includes(scope.mode) && snapshot.collection.reachedStart && snapshot.collection.newestSettled && !snapshot.collection.unverifiedGaps) {
+        if (result.maxCmid != null && ['all','incremental'].includes(scope.mode) && snapshot.collection.reachedStart && snapshot.collection.newestSettled && !snapshot.collection.unverifiedGaps && snapshot.messages.every(m=>Number.isFinite(m.conversation_message_id))) {
           try{
             // The archive was already generated. A failed checkpoint must not
             // turn that successful download into a failed export.

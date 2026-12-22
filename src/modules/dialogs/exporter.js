@@ -54,7 +54,7 @@ export async function exportDialog(snapshot, { logger, settings = {}, incrementa
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
   const durationMs = Math.round(performance.now() - startedAt);
-  notifyProgress(onProgress, { stage: 'complete', termination:snapshot.collection?.termination, oldestVisibleDate:snapshot.collection?.oldestVisibleDate, retryCount:snapshot.collection?.retryCount||0, newestSettled:snapshot.collection?.newestSettled, excludedWithoutDate:snapshot.period?.excludedWithoutDate || 0, undatedSaved:snapshot.undatedMessages.length, recoveredCalendarDays:snapshot.period?.recoveredCalendarDays||0, unverifiedGaps:snapshot.collection?.unverifiedGaps||0, mediaSkipped:media.downloadSkipped, linked:media.skipped?.length||0, bytes: output.length, messages: snapshot.messages.length, downloaded: media.downloaded, failed: media.unavailable.length, retries: media.retries || 0, total: media.discovered, durationMs });
+  notifyProgress(onProgress, { stage: 'complete', method:snapshot.collection?.method, verifiedFromServer:snapshot.collection?.verifiedFromServer, fallbackReason:snapshot.collection?.fallbackReason, termination:snapshot.collection?.termination, oldestVisibleDate:snapshot.collection?.oldestVisibleDate, retryCount:snapshot.collection?.retryCount||0, newestSettled:snapshot.collection?.newestSettled, excludedWithoutDate:snapshot.period?.excludedWithoutDate || 0, undatedSaved:snapshot.undatedMessages.length, recoveredCalendarDays:snapshot.period?.recoveredCalendarDays||0, unverifiedGaps:snapshot.collection?.unverifiedGaps||0, mediaSkipped:media.downloadSkipped, linked:media.skipped?.length||0, bytes: output.length, messages: snapshot.messages.length, downloaded: media.downloaded, failed: media.unavailable.length, retries: media.retries || 0, total: media.discovered, durationMs });
   return { count: snapshot.messages.length, maxCmid: snapshot.stats.max, bytes: output.length, media, durationMs };
 }
 
@@ -110,7 +110,7 @@ function buildDateDiagnostics(snapshot,period){
     if(m.datePrecision==='day')group.dateOnly++;if(m.dateSource==='cmid-neighbors')group.recovered++;
   }
   const stats=analyzeCmids(snapshot.messages);
-  return {version:'0.13.4',collectedCount:period.collectedCount,selectedCount:period.selectedCount,withoutDate:period.collectedRange.undated,selectedRecovered:period.recoveredCalendarDays,bySource:groups,cmid:{count:stats.segments.reduce((n,s)=>n+s.count,0),missingCount:stats.missingTotal,unverifiedLargeGaps:stats.uncollected},collection:{termination:snapshot.collection?.termination||null,newestSettled:Boolean(snapshot.collection?.newestSettled),steps:snapshot.collection?.iteration||0,retryCount:snapshot.collection?.retryCount||0,oldestVisibleDate:snapshot.collection?.oldestVisibleDate||null,topReached:Boolean(snapshot.collection?.topReached)},requestedDates:{from:period.dateFrom,to:period.dateTo},actualDates:{earliest:period.actualRange.earliest,latest:period.actualRange.latest},cache:{status:snapshot.cache?.status||null,code:snapshot.cache?.code||null}};
+  return {version:'0.14.0',collectedCount:period.collectedCount,selectedCount:period.selectedCount,withoutDate:period.collectedRange.undated,selectedRecovered:period.recoveredCalendarDays,bySource:groups,cmid:{count:stats.segments.reduce((n,s)=>n+s.count,0),missingCount:stats.missingTotal,unverifiedLargeGaps:stats.uncollected},collection:{method:snapshot.collection?.method||null,fallbackReason:snapshot.collection?.fallbackReason||null,serverTotal:snapshot.collection?.serverTotal??null,serverFetched:snapshot.collection?.serverFetched??null,verifiedFromServer:Boolean(snapshot.collection?.verifiedFromServer),termination:snapshot.collection?.termination||null,newestSettled:Boolean(snapshot.collection?.newestSettled),steps:snapshot.collection?.iteration||0,retryCount:snapshot.collection?.retryCount||0,oldestVisibleDate:snapshot.collection?.oldestVisibleDate||null,topReached:Boolean(snapshot.collection?.topReached)},requestedDates:{from:period.dateFrom,to:period.dateTo},actualDates:{earliest:period.actualRange.earliest,latest:period.actualRange.latest},cache:{status:snapshot.cache?.status||null,code:snapshot.cache?.code||null}};
 }
 
 export function filterMessagesByRange(messages, settings = {}) {
@@ -145,7 +145,8 @@ async function archiveManifest(snapshot, entries, media) {
       retryCount:snapshot.collection?.retryCount||0,
       oldestVisibleDate:snapshot.collection?.oldestVisibleDate||null,
       unverifiedCmidGaps:snapshot.collection?.unverifiedGaps||0,
-      verifiedFromServer:false,
+      verifiedFromServer:Boolean(snapshot.collection?.verifiedFromServer),
+      method:snapshot.collection?.method||null, fallbackReason:snapshot.collection?.fallbackReason||null, serverTotal:snapshot.collection?.serverTotal??null,serverFetched:snapshot.collection?.serverFetched??null,coverageVerified:Boolean(snapshot.collection?.coverageVerified),
       cacheStatus:snapshot.cache?.status||null,cacheError:snapshot.cache?.code||null
     },
     messages: {
@@ -159,14 +160,14 @@ async function archiveManifest(snapshot, entries, media) {
         historyStartReached: Boolean(snapshot.collection?.reachedStart || snapshot.collection?.status === 'complete'),
         unavailableCount: 0,
         unavailableRanges: [],
-        probablyUncollectedCount: snapshot.stats.uncollected || 0,
-        probablyUncollectedRanges: snapshot.stats.uncollectedRanges || [],
+        probablyUncollectedCount: snapshot.collection?.verifiedFromServer?0:snapshot.stats.uncollected || 0,
+        probablyUncollectedRanges: snapshot.collection?.verifiedFromServer?[]:snapshot.stats.uncollectedRanges || [],
         collectedSegments: snapshot.stats.segments || [],
       },
       sources,
     },
     media,
-    note: 'CMID is not guaranteed continuous. History start and newest are inferred from the VK UI, not confirmed by the server; missing or deleted messages and unavailable media cannot be guaranteed.',
+    note: 'API coverage checks the returned count, overlapping pages and head, not a transactional server snapshot. DOM collection is heuristic. Deleted/inaccessible messages and unavailable media cannot be guaranteed. CMIDs need not be continuous.',
     files,
   };
 }
@@ -261,11 +262,8 @@ function asViewerLegacy(messages, snapshot, mediaFiles = []) {
 }
 export function asViewer(messages, snapshot, mediaFiles = []) {
   const localMedia = new Map(mediaFiles.map((item) => [item.url, item.path]));
-  const data = messages.map((message) => ({
-    ...publicMessage(message),
-    cmid: message.conversation_message_id,
-    attachments: (message.attachments || []).map((item) => { const info = attachmentInfo(item); return { ...info, local: localMedia.get(info.url) || '' }; }),
-  }));
+  const withMedia=message=>message?{...message,attachments:(message.attachments||[]).map(item=>{const info=attachmentInfo(item);return {...info,local:localMedia.get(info.url)||''};}),reply:withMedia(message.reply),forwarded:(message.forwarded||[]).map(withMedia)}:null;
+  const data=messages.map(message=>({...withMedia(publicMessage(message)),cmid:message.conversation_message_id}));
   const payload = JSON.stringify(data).replace(/</g, '\\u003c');
   const title = escapeHtml(snapshot.title || `Диалог ${snapshot.peerId || ''}`);
   return viewerDocument(title, payload);
@@ -279,7 +277,7 @@ function viewerDocument(title, payload) {
 const data=JSON.parse(document.querySelector('#data').textContent),root=document.querySelector('#messages'),search=document.querySelector('#search'),author=document.querySelector('#author'),kind=document.querySelector('#kind'),cmid=document.querySelector('#cmid'),lightbox=document.querySelector('#lightbox'),lightboxImage=document.querySelector('#lightbox-image');
 [...new Set(data.map(x=>x.author).filter(Boolean))].sort().forEach(x=>author.add(new Option(x,x)));
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const context=(x,label)=>x?'<div class="context"><b>'+label+(x.author?' · '+esc(x.author):'')+'</b><div>'+esc(x.text||'').split(String.fromCharCode(10)).join('<br>')+'</div></div>':'';
+const context=(x,label)=>x?'<div class="context"><b>'+label+(x.author?' · '+esc(x.author):'')+'</b><div>'+esc(x.text||'').split(String.fromCharCode(10)).join('<br>')+'</div>'+(x.attachments||[]).map(media).join('')+(x.forwarded||[]).map(v=>context(v,'Переслано')).join('')+'</div>':'';
 const reactionList=x=>(x.reactions||[]).length?'<div class="reactions">Реакции: '+x.reactions.map(r=>esc(r.id)+' × '+esc(r.count)).join(' · ')+'</div>':'';
 const media=v=>{const u=v.local||v.url||'',lower=u.toLowerCase().split('?')[0].split('#')[0],safe=u.startsWith('https://')||u.startsWith('media/'),has=extensions=>extensions.some(ext=>lower.endsWith(ext)),label=v.name||v.type||'Вложение';if(!safe)return'';if(v.type==='photo'||v.type==='sticker'||has(['.jpg','.jpeg','.png','.gif','.webp','.avif']))return'<img class="attachment" data-lightbox src="'+esc(u)+'" loading="lazy" alt="'+esc(label)+'">';if(v.type==='voice'||v.type==='audio'||has(['.mp3','.ogg','.m4a','.wav']))return'<audio class="attachment" controls preload="none" src="'+esc(u)+'"></audio>';if(v.type==='video'||has(['.mp4','.webm']))return'<video class="attachment" controls preload="metadata" src="'+esc(u)+'"></video>';return'<a class="attachment file-card" target="_blank" rel="noopener noreferrer" href="'+esc(u)+'"><b>'+esc(label)+'</b><small>'+(v.local?'Локальный файл':'Внешняя ссылка')+' · '+esc(v.type||'attachment')+'</small></a>'};
 function render(){const q=search.value.toLowerCase(),a=author.value,k=kind.value;const rows=data.filter(x=>{const items=x.attachments||[],hay=[x.text,x.author,x.reply?.text,...(x.forwarded||[]).map(v=>v.text),...items.map(v=>v.name||v.url||'')].join(' ').toLowerCase();return(!q||hay.includes(q))&&(!a||x.author===a)&&(!k||(k==='with'?items.length:items.some(v=>v.type===k)))});root.innerHTML=rows.length?rows.map(x=>'<article class="message" data-cmid="'+(x.cmid??'')+'"><header><b>'+esc(x.author||'Без автора')+'</b><time>'+esc(x.date)+'</time><span class="cmid">CMID '+esc(x.cmid??'—')+'</span></header>'+context(x.reply,'Ответ')+(x.forwarded||[]).map(v=>context(v,'Переслано')).join('')+'<div>'+esc(x.text).split(String.fromCharCode(10)).join('<br>')+'</div>'+reactionList(x)+'<div class="attachments">'+(x.attachments||[]).map(media).join('')+'</div></article>').join(''):'<div class="empty">Сообщения не найдены</div>';root.querySelectorAll('[data-lightbox]').forEach(img=>img.onclick=()=>{lightboxImage.src=img.src;lightbox.showModal()});document.querySelector('#summary').textContent='Показано '+rows.length+' из '+data.length+' · Вложений '+rows.reduce((n,x)=>n+(x.attachments||[]).length,0)+' · Авторов '+new Set(data.map(x=>x.author).filter(Boolean)).size;}
@@ -299,6 +297,10 @@ export function attachmentInfo(item) {
     return { type, url: best?.url || value.max_size_url || value.url || '', name: '' };
   }
   if (type === 'audio_message') return { type: 'voice', url: value.link_mp3 || value.link_ogg || value.url || '', name: value.title || 'Голосовое сообщение' };
+  if (type === 'video') {
+    const direct=Object.entries(value.files||{}).filter(([key,url])=>/^mp4_\d+$/.test(key)&&typeof url==='string').sort((a,b)=>Number(b[0].slice(4))-Number(a[0].slice(4)))[0]?.[1];
+    return {type,url:direct||value.url||value.player||'',name:value.title||''};
+  }
   if (type === 'doc') return { type: 'document', url: value.url || '', name: value.title || value.name || '' };
   if (type === 'audio') return { type, url: value.url || '', name: [value.artist, value.title].filter(Boolean).join(' — ') };
   if (type === 'sticker') {
@@ -350,9 +352,16 @@ async function appendMedia(entries, messages, folder, logger, onProgress, signal
   return report;
 }
 
+function* relatedMedia(message) {
+  if(!message)return;
+  yield* message.attachments||[];
+  if(message.reply)yield* relatedMedia(message.reply);
+  for(const forwarded of message.forwarded||[])yield* relatedMedia(forwarded);
+}
+
 export function collectMediaReferences(messages) {
   const unique = new Map();
-  for (const message of messages) for (const item of message.attachments || []) {
+  for (const message of messages) for (const item of relatedMedia(message)) {
     const info = attachmentInfo(item);
     const key = info.url || `${message.conversation_message_id}:${info.type}:${info.name}`;
     const cmid = message.conversation_message_id ?? null;
@@ -443,7 +452,7 @@ function isDirectMediaUrl(value) {
     const url = new URL(value);
     if (url.protocol !== 'https:') return false;
     if (/\.(?:jpe?g|png|gif|webp|avif|mp4|webm|mp3|ogg|m4a|wav)(?:$|[?#])/i.test(url.href)) return true;
-    return /(?:^|\.)(?:userapi\.com|vkuseraudio\.net|vkuserphoto\.ru|vkcdn\.ru)$/i.test(url.hostname);
+    return /(?:^|\.)(?:userapi\.com|vkuseraudio\.net|vkuserphoto\.ru|vkcdn\.ru|vkvideo\.ru)$/i.test(url.hostname);
   } catch { return false; }
 }
 

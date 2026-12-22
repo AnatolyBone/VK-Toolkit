@@ -7,7 +7,7 @@
   const interesting = (url) => /message|history|conversation|im\b/i.test(String(url));
   const currentPeer=()=>{ const p=new URLSearchParams(location.search);const raw=p.get('sel')||p.get('peer')||p.get('peer_id')||location.pathname.match(/\/(?:im\/convo|im|mail)\/(-?\d+)/)?.[1];return /^c\d+$/.test(raw||'')?2_000_000_000+Number(raw.slice(1)):/^-?\d+$/.test(raw||'')?Number(raw):null; };
   // Observe only ordinary history requests already issued by the VK page.
-  // Never send background history/API requests or capture credentials.
+  // Explicit exports may separately use the page API; never capture credentials.
   const historyRequests=new Map();let sequence=0;
   const isHistoryRequest=url=>/getHistory|history|al_im\.php|messages\.get(?:ById|ByConversationMessageId)?(?:[/?&#]|$)/i.test(String(url));
   const beginHistory=(url,peerId)=>{
@@ -25,8 +25,36 @@
   };
   const publish = (url, text, peerId = currentPeer()) => {
     if (!interesting(url) || !text || text.length > 25_000_000) return;
-    window.postMessage({ type: 'vk-toolkit:network-response', payload: { url: String(url), text, peerId } }, location.origin);
+    window.postMessage({ type: 'vk-toolkit:network-response', payload: { url: String(url).split(/[?#]/,1)[0], text, peerId } }, location.origin);
   };
+
+  let batchBusy=false,bridgeStopped=false;
+  const handleBatch=async event=>{
+    const d=event.data;
+    if(event.source!==window||event.origin!==location.origin||d?.type!=='vk-toolkit:history-page')return;
+    if(typeof d.requestId!=='string'||d.requestId.length>80||!Number.isSafeInteger(d.peerId)||d.peerId!==currentPeer()||
+      !Number.isSafeInteger(d.offset)||d.offset<0||!Number.isInteger(d.count)||d.count<1||d.count>200)return;
+    const respond=(payload)=>{if(!bridgeStopped)window.postMessage({type:'vk-toolkit:history-page-result',requestId:d.requestId,peerId:d.peerId,...payload},location.origin);};
+    if(batchBusy){respond({code:'api_busy'});return;}
+    if(typeof window.vkApi?.api!=='function'){respond({code:'api_unavailable'});return;}
+    batchBusy=true;
+    try{
+      const data=await window.vkApi.api('messages.getHistory',{peer_id:d.peerId,offset:d.offset,count:d.count,extended:1,v:'5.199'});
+      if(currentPeer()!==d.peerId){respond({code:'peer_changed'});return;}
+      const error=data?.error;
+      if(error){respond({code:Number(error.error_code)===6?'rate_limit':Number(error.error_code)===10?'temporary':'api_rejected'});return;}
+      const page=data?.response??data;
+      // Only history fields cross the bridge. No auth, request headers, or
+      // unrestricted method or URL parameter is accepted.
+      if(!Array.isArray(page?.items)){respond({code:'invalid_api_response'});return;}
+      try{respond({page:JSON.parse(JSON.stringify({count:page.count,items:page.items,profiles:page.profiles,groups:page.groups}))});}
+      catch{respond({code:'invalid_api_response'});}
+    }catch(error){
+      const code=Number(error?.error_code??error?.error?.error_code);
+      respond({code:code===6?'rate_limit':code===10?'temporary':'api_rejected'});
+    }finally{batchBusy=false;}
+  };
+  window.addEventListener('message',handleBatch);
 
   let scanned = new WeakMap();
   const ROWS='.ConvoHistory__messageBlock,[data-cmid],[data-conversation-message-id],[data-message-id],.im-mess[data-msgid]';
@@ -120,6 +148,7 @@
   else document.addEventListener('readystatechange', startReactObserver, { once: true });
 
   window.fetch = async function (...args) {
+    if(batchBusy)return originalFetch.apply(this,args);
     const peerId=currentPeer(),url=args[0]?.url||args[0],token=beginHistory(url,peerId);
     try{
       const response=await originalFetch.apply(this,args);
@@ -134,6 +163,7 @@
     return originalOpen.call(this,method,url,...rest);
   };
   XMLHttpRequest.prototype.send = function (...args) {
+    if(batchBusy)return originalSend.apply(this,args);
     const token=beginHistory(this.__vkToolkitUrl,this.__vkToolkitPeer);
     if(token!=null)this.addEventListener('loadend',()=>endHistory(token),{once:true});
     if(interesting(this.__vkToolkitUrl))this.addEventListener('load',()=>{
@@ -144,6 +174,7 @@
   };
   window.addEventListener('message', function stop(event) {
     if (event.source !== window || event.data?.type !== 'vk-toolkit:network-stop') return;
+    bridgeStopped=true;window.removeEventListener('message',handleBatch);
     window.fetch = originalFetch;
     XMLHttpRequest.prototype.open = originalOpen;
     XMLHttpRequest.prototype.send = originalSend;

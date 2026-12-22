@@ -242,6 +242,31 @@ export function parseNetworkPayload(payload) {
   return found;
 }
 
+// A dedicated API page has an explicit schema. Do not recursively scan attachments
+// or forwarded messages as if they were top-level history items.
+export function normalizeHistoryPage(raw, peerId, limit=200) {
+  const fail=code=>{throw Object.assign(new Error(code),{code});};
+  const err=raw?.error;
+  if(err){const code=Number(err.error_code);fail(code===6?'rate_limit':code===10?'temporary':'api_rejected');}
+  const page=raw?.response??raw;
+  if(!page||!Array.isArray(page.items)||!Number.isSafeInteger(page.count)||page.count<0||page.items.length>limit)fail('invalid_api_response');
+  const profiles=buildProfiles({profiles:page.profiles,groups:page.groups});
+  const messages=page.items.map(item=>{
+    if(!item||Number(item.peer_id)!==peerId)fail('wrong_peer');
+    const cmid=Number(item.conversation_message_id), id=Number(item.id);
+    if(!(Number.isSafeInteger(cmid)&&cmid>0)&&!(Number.isSafeInteger(id)&&id>0))fail('missing_message_id');
+    return normalizeMessage({
+      ...item,id:Number.isSafeInteger(id)&&id>0?id:null,conversation_message_id:Number.isSafeInteger(cmid)&&cmid>0?cmid:null,peer_id:peerId,
+      dateSource:'api',datePrecision:'exact',
+      author:profiles.get(Number(item.from_id))||String(item.from_id??''),
+      reply:normalizeRelated(item.reply_message,profiles),
+      forwarded:(Array.isArray(item.fwd_messages)?item.fwd_messages:[]).map(v=>normalizeRelated(v,profiles)).filter(Boolean),
+      reactions:normalizeReactions(item.reactions),service:normalizeService(item.action)
+    },'network');
+  });
+  return {count:page.count,messages};
+}
+
 export function normalizeMessage(message, source = 'unknown') {
   const rawDate = message.date;
   const date = message.datePrecision==='day' && /^\d{4}-\d{2}-\d{2}$/.test(String(rawDate||'')) && parseMessageDate(rawDate)?rawDate:parseMessageDate(rawDate);

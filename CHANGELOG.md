@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.14.0
+
+- Add native page API history batches (up to 200) for the open authorized conversation; no token or cookie extraction. Each automatic API export starts at offset zero and exports only fresh API rows.
+- Validate count, peer, unique identities, overlapping pages and final head; date and recent-count boundaries, bounded retries and cancel/pause. Fall back to the existing DOM collector on unsupported or inconsistent API responses.
+- Report method, fallback reason, API count and fetched count in diagnostics; show batch progress. Include forwarded/reply media and direct MP4 URLs where provided.
+- Retain all period controls, cache reset, local ZIP/VKT, incremental export and other modules.
+- Add synthetic pagination, drift, date, schema, cancellation and nested-media tests. Document source/license review and live VK verification limits.
+
 ## 0.13.4
 
 ### Added

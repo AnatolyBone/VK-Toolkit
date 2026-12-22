@@ -69,7 +69,7 @@ export class DialogRenderer {
         [data-cache-status][data-state="warn"]{color:#e5ae55}
         .error{font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;margin-top:6px}
       </style>
-      <header><span>VK Toolkit · Экспорт <small>0.13.4</small></span><small data-dialog-title>Откройте диалог</small></header>
+      <header><span>VK Toolkit · Экспорт <small>0.14.0</small></span><small data-dialog-title>Откройте диалог</small></header>
       <div data-period-controls>${periodFieldsMarkup()}</div>
       <label class="check"><input data-wizard-media type="checkbox" checked> Скачать вложения в архив</label>
       <label class="check"><input data-wizard-encrypt type="checkbox"> Зашифровать архив паролем</label>
@@ -231,7 +231,7 @@ export class DialogRenderer {
     if(detail.stage==='complete')this.lastExportCompleted=true;
     const mb=detail.bytes?` · ${(detail.bytes/1048576).toFixed(1)} МБ`:'';
     const labels={
-      collecting:detail.phase==='newest'?'Переход к последним сообщениям…':detail.phase==='retry'?`Повторная загрузка старых сообщений · попытка ${detail.attempt}/${detail.maxAttempts}`:detail.phase==='waiting'?'Ожидание загрузки истории ВК…':`Сбор истории · шаг ${detail.iteration} · в периоде ${detail.selected}/${detail.count}`,
+      collecting:detail.phase==='batch'?`Пакетный сбор API · ${detail.count}/${detail.total??'…'} · в периоде ${detail.selected}`:detail.phase==='fallback'?'API недоступен · переход на сбор прокруткой…':detail.phase==='newest'?'Переход к последним сообщениям…':detail.phase==='retry'?`Повторная загрузка старых сообщений · попытка ${detail.attempt}/${detail.maxAttempts}`:detail.phase==='waiting'?'Ожидание загрузки истории ВК…':`Сбор истории · шаг ${detail.iteration} · в периоде ${detail.selected}/${detail.count}`,
       preparing:'Подготовка данных…',
       'media-skipped':`Сохранено ссылками: ${detail.total||0} вложений`,
       building:`Упаковка архива${mb}…`,encrypting:`Шифрование архива${mb}…`,downloading:`Подготовка скачивания${mb}…`,
@@ -240,6 +240,8 @@ export class DialogRenderer {
     health.textContent=detail.stage==='media'?`Вложения ${detail.current}/${detail.total} · готово ${detail.downloaded} · ошибок ${detail.failed||0}${mb}`:labels[detail.stage]||'Экспорт…';
     if(detail.oldestVisibleDate)health.textContent+=' · дошли до '+new Date(detail.oldestVisibleDate).toLocaleDateString('ru-RU');
     if(detail.stage==='complete'&&['history_top_unconfirmed','history_loading_timeout','scroll_stalled','scroll_container_missing'].includes(detail.termination))health.textContent+=' · не удалось подтвердить начало выбранной истории';
+    if(detail.stage==='complete'&&detail.method==='api')health.textContent+=' · страницы API сверены';
+    if(detail.stage==='complete'&&detail.fallbackReason)health.textContent+=' · резервный DOM-сбор';
     if(detail.stage==='complete'&&detail.retryCount)health.textContent+=` · повторных загрузок: ${detail.retryCount}`;
     if(detail.recoveredCalendarDays)health.textContent+=` · дата восстановлена по CMID: ${detail.recoveredCalendarDays}`;
     if(detail.excludedWithoutDate)health.textContent+=` · без даты: ${detail.excludedWithoutDate}`+(detail.undatedSaved?` (отдельно: ${detail.undatedSaved})`:' (не включены)');
@@ -281,9 +283,10 @@ export class DialogRenderer {
     if(this.exporting||this.lastExportCompleted)return;
     const health=this.root.querySelector('[data-health]');
     health.dataset.state='idle';
-    if(collection?.active)health.textContent=collection.paused?'Сбор приостановлен':`Сбор истории · шаг ${collection.iteration}`;
+    if(collection?.active)health.textContent=collection.paused?'Сбор приостановлен':collection.method==='api'?`API · ${collection.count??0}/${collection.total??'…'}`:`Сбор истории · шаг ${collection.iteration}`;
     else if(collection?.status==='reset'){health.dataset.state='ok';health.textContent='Сбор сброшен · 0 сообщений';}
     else if(collection?.status==='cancelled'){health.dataset.state='warn';health.textContent='Сбор остановлен пользователем';}
+    else if(collection?.verifiedFromServer&&['complete','period-complete'].includes(collection.status)){health.dataset.state='ok';health.textContent=`Страницы API сверены · ${collection.serverFetched}/${collection.serverTotal}`;}
     else if(collection?.status==='complete'){health.dataset.state=stats.uncollected?'warn':'ok';health.textContent=stats.uncollected?'Прокрутка достигла верхней границы, но есть непроверенные пропуски CMID':'Достигнута верхняя граница истории в интерфейсе';}
     else if(collection?.status==='period-complete'){health.dataset.state='ok';health.textContent='Граница выбранного периода пройдена';}
     else if(collection?.status==='stable'){health.dataset.state='warn';health.textContent='Сбор завершён · полнота не подтверждена'+(collection.oldestVisibleDate?' · дошли до '+new Date(collection.oldestVisibleDate).toLocaleDateString('ru-RU'):'');}
