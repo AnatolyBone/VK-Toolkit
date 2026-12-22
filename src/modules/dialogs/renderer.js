@@ -11,6 +11,7 @@ export class DialogRenderer {
   constructor({collector,onCollect,onPause,onStop,onExport}) {
     Object.assign(this,{collector,onCollect,onPause,onStop,onExport});
     this.exporting=false;
+    this.resetting=false;
     this.exportOptions={downloadMedia:true,encrypt:false};
     this.unsubscribers=[];
     this.mediaTouched=false;
@@ -68,12 +69,13 @@ export class DialogRenderer {
         [data-cache-status][data-state="warn"]{color:#e5ae55}
         .error{font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;margin-top:6px}
       </style>
-      <header><span>VK Toolkit · Экспорт <small>0.13.3</small></span><small data-dialog-title>Откройте диалог</small></header>
+      <header><span>VK Toolkit · Экспорт <small>0.13.4</small></span><small data-dialog-title>Откройте диалог</small></header>
       <div data-period-controls>${periodFieldsMarkup()}</div>
       <label class="check"><input data-wizard-media type="checkbox" checked> Скачать вложения в архив</label>
       <label class="check"><input data-wizard-encrypt type="checkbox"> Зашифровать архив паролем</label>
       <div class="preview" data-preview></div>
       <button class="primary" type="button" data-export>Скачать ZIP</button>
+      <div class="actions"><button type="button" data-reset>Сбросить сбор этого диалога</button></div>
       <div class="progress" title="Охват CMID"><i data-progress></i></div>
       <div data-health data-state="idle" role="status">Сбор ещё не запускался</div>
       <div class="actions">
@@ -92,6 +94,7 @@ export class DialogRenderer {
     document.documentElement.appendChild(this.host);
     this.collectButton=this.root.querySelector('[data-collect]');
     this.exportButton=this.root.querySelector('[data-export]');
+    this.resetButton=this.root.querySelector('[data-reset]');
     this.pauseButton=this.root.querySelector('[data-pause]');
     this.stopButton=this.root.querySelector('[data-stop]');
     this.cancelExportButton=this.root.querySelector('[data-cancel-export]');
@@ -99,6 +102,10 @@ export class DialogRenderer {
     this.encryptInput=this.root.querySelector('[data-wizard-encrypt]');
     this.periodControls=new PeriodControls(this.root.querySelector('[data-period-controls]'),()=>this.refreshControls());
     this.exportButton.addEventListener('click',()=>this.requestExport(this.readOptions()));
+    this.resetButton.addEventListener('click',()=>{
+      const peer=this.collector.peerId;
+      if(!this.resetButton.disabled&&window.confirm('Сбросить локальный сбор и точку последнего экспорта этого диалога? Сообщения ВКонтакте и скачанные ZIP не удаляются.'))void this.requestReset(peer);
+    });
     this.collectButton.addEventListener('click',()=>this.run(this.onCollect));
     this.pauseButton.addEventListener('click',this.onPause);
     this.stopButton.addEventListener('click',this.onStop);
@@ -106,11 +113,13 @@ export class DialogRenderer {
     this.mediaInput.addEventListener('change',()=>{this.mediaTouched=true;this.refreshControls();});
     this.encryptInput.addEventListener('change',()=>{this.encryptTouched=true;this.refreshControls();});
     this.unsubscribers.push(this.collector.events.on('dialogs:progress',stats=>this.update(stats)));
+    this.unsubscribers.push(this.collector.events.on('dialogs:resetting',()=>this.refreshControls()));
     this.unsubscribers.push(this.collector.events.on('dialogs:cache',status=>this.showCacheStatus(status)));
     this.unsubscribers.push(this.collector.events.on('dialogs:collecting',state=>{
       if(!this.root)return;
       this.root.toggleAttribute('data-collecting',state.active);
       if(state.active&&!this.exporting)this.lastExportCompleted=false;
+      if(state.status==='reset'){this.lastExportCompleted=false;if(['collected','incremental'].includes(this.periodControls.getOptions().rangeMode))this.periodControls.setOptions({rangeMode:'all'});}
       this.pauseButton.textContent=state.paused?'Продолжить':'Пауза';
       this.collectButton.textContent=state.active?`Сбор · ${state.iteration}`:'Собрать всю историю без экспорта';
       this.updateHealth(this.collector.store.stats(),state);
@@ -129,7 +138,7 @@ export class DialogRenderer {
   requestExport(options,expectedPeer=this.collector.peerId) {
     try {
       if(!this.root||this.collector.peerId==null||this.collector.peerId!==expectedPeer)throw new Error('Откройте нужный диалог и повторите экспорт');
-      if(this.exporting||this.collector.collection.active)throw new Error('Дождитесь завершения сбора или остановите его');
+      if(this.exporting||this.resetting||this.collector.resetting||this.collector.collection.active)throw new Error('Дождитесь завершения сбора или остановите его');
       resolvePeriod(options);
       this.periodControls.setOptions(options);
       this.mediaInput.checked=options.downloadMedia!==false;
@@ -144,20 +153,35 @@ export class DialogRenderer {
     }
   }
 
+  async requestReset(expectedPeer=this.collector.peerId){
+    if(!this.root||this.collector.peerId==null||this.collector.peerId!==expectedPeer)return {ok:false,error:'Открыт другой диалог.'};
+    if(this.exporting||this.resetting||this.collector.resetting||this.collector.collection.active)return {ok:false,error:'Сначала остановите сбор или экспорт.'};
+    this.resetting=true;this.lastExportCompleted=false;this.showError('');this.refreshControls();
+    try{
+      const result=await this.collector.resetCurrent(expectedPeer);
+      return {ok:true,cleanupWarning:Boolean(result.cleanupWarning)};
+    }catch(error){this.showError(error.message||String(error));return {ok:false,error:error.message||String(error)};}
+    finally{this.resetting=false;this.refreshControls();}
+  }
+
   refreshControls() {
     if(!this.root||!this.periodControls)return;
-    const locked=this.exporting||this.collector.collection.active;
+    const resetBusy=this.resetting||this.collector.resetting;
+    const locked=this.exporting||resetBusy||this.collector.collection.active;
     let scope=null,error=null;
     try{scope=resolvePeriod(this.periodControls.getOptions());}catch(e){error=e.message;}
     this.periodControls.setDisabled(locked);
     this.mediaInput.disabled=this.encryptInput.disabled=locked;
     this.collectButton.disabled=locked||this.collector.peerId==null;
-    this.exportButton.disabled=locked||this.collector.peerId==null||Boolean(error);
+    this.exportButton.disabled=locked||this.collector.peerId==null||Boolean(error)||Boolean(this.collector.freshRequired&&scope?.mode==='collected');
+    if(this.resetButton){this.resetButton.disabled=locked||this.collector.peerId==null;this.resetButton.textContent=resetBusy?'Сбрасываем сбор…':'Сбросить сбор этого диалога';}
     if(!this.exporting)this.exportButton.textContent=this.encryptInput.checked?'Скачать VKT':'Скачать ZIP';
     const preview=this.root.querySelector('[data-preview]');
     if(error){preview.textContent='Выберите корректный диапазон.';return;}
+    if(resetBusy){preview.textContent='Очищаем локальный сбор…';return;}
     if(locked){preview.textContent=this.exporting?'Идёт экспорт выбранного периода.':'Выполняется сбор переписки.';return;}
     const snapshot=this.collector.snapshot();
+    if(snapshot.freshRequired){preview.textContent='Сбор сброшен · 0 сообщений. Выберите период и нажмите «Скачать ZIP». Новый сбор начнётся с последних сообщений.';return;}
     const messages=selectMessages(snapshot.messages,scope);
     const unknown=messageDateRange(snapshot.messages).undated;
     preview.textContent=`Сейчас найдено: ${messages.length} сообщений. ${scope.autoCollect?'Расширение попробует загрузить недостающую историю.':'Без дополнительной прокрутки.'}`+
@@ -170,7 +194,7 @@ export class DialogRenderer {
   }
 
   async runExport(options={}) {
-    if(this.exporting)return;
+    if(this.exporting||this.resetting||this.collector.resetting)return;
     this.exporting=true;
     this.lastExportCompleted=false;
     this.showError('');
@@ -182,7 +206,7 @@ export class DialogRenderer {
     catch(error){
       if(!this.root)return;
       if(error?.name==='AbortError'||this.exportController.signal.aborted){
-        const health=this.root.querySelector('[data-health]');health.dataset.state='warn';health.textContent='Экспорт отменён · архив не создан';
+        const health=this.root.querySelector('[data-health]');health.dataset.state='warn';health.textContent=this.collector.freshRequired?'Сбор сброшен · 0 сообщений':'Экспорт отменён · архив не создан';
       }else this.showError(error.message||String(error));
     }finally{
       this.exporting=false;this.exportController=null;
@@ -258,6 +282,7 @@ export class DialogRenderer {
     const health=this.root.querySelector('[data-health]');
     health.dataset.state='idle';
     if(collection?.active)health.textContent=collection.paused?'Сбор приостановлен':`Сбор истории · шаг ${collection.iteration}`;
+    else if(collection?.status==='reset'){health.dataset.state='ok';health.textContent='Сбор сброшен · 0 сообщений';}
     else if(collection?.status==='cancelled'){health.dataset.state='warn';health.textContent='Сбор остановлен пользователем';}
     else if(collection?.status==='complete'){health.dataset.state=stats.uncollected?'warn':'ok';health.textContent=stats.uncollected?'Прокрутка достигла верхней границы, но есть непроверенные пропуски CMID':'Достигнута верхняя граница истории в интерфейсе';}
     else if(collection?.status==='period-complete'){health.dataset.state='ok';health.textContent='Граница выбранного периода пройдена';}
@@ -268,6 +293,7 @@ export class DialogRenderer {
     if(!this.root)return;
     const node=this.root.querySelector('[data-cache-status]');
     const descriptions={
+      reset_cleanup:'Сбор сброшен. Часть старого кэша не удалось удалить; он не будет использован для нового сбора.',
       quota:'Кэш не сохранён: хранилище переполнено. Освободите место. ZIP доступен; не закрывайте вкладку до экспорта.',
       save_error:'Кэш не сохранён. Повторим позже. ZIP доступен; не закрывайте вкладку до экспорта.',
       restore_error:'Не удалось восстановить сохранённую историю. Повторите сбор; старый кэш не удалён.',

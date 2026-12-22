@@ -7,7 +7,7 @@ import { getPeerId, isMessagesPage } from './parser.js';
 import { resolvePeriod } from './period.js';
 import { createDialogMessageHandler } from './popupBridge.js';
 import {removeExtensionListener} from '../../core/lifecycle.js';
-import {storageErrorCode} from './sessionPersistence.js';
+import {storageErrorCode,resetKey} from './sessionPersistence.js';
 
 let state = null;
 
@@ -49,16 +49,14 @@ export default {
           const error = new Error('Экспорт отменён или открыт другой диалог'); error.name='AbortError'; throw error;
         }
         // Non-incremental exports don't depend on checkpoint storage reads.
-        const previous=settings.incremental?(await chrome.storage.local.get('dialogArchiveState')).dialogArchiveState?.[snapshot.peerId]||{}:{};
+        const previous=settings.incremental?await collector.persistence.checkpoint(snapshot.peerId,snapshot.generation):{};
         const result = await exportDialog(snapshot, { logger, settings, password, onProgress, signal, incrementalFrom: settings.incremental ? previous.lastCmid : null });
         if (result.maxCmid != null && ['all','incremental'].includes(scope.mode) && snapshot.collection.reachedStart && snapshot.collection.newestSettled && !snapshot.collection.unverifiedGaps) {
           try{
             // The archive was already generated. A failed checkpoint must not
             // turn that successful download into a failed export.
             ctx.lifecycle?.require();
-            const current=(await chrome.storage.local.get('dialogArchiveState')).dialogArchiveState||{};
-            const lastCmid=Math.max(current[snapshot.peerId]?.lastCmid||0,result.maxCmid);
-            await chrome.storage.local.set({dialogArchiveState:{...current,[snapshot.peerId]:{lastCmid,exportedAt:new Date().toISOString(),title:snapshot.title}}});
+            await collector.persistence.saveCheckpoint(snapshot.peerId,snapshot.generation,{lastCmid:result.maxCmid,exportedAt:new Date().toISOString(),title:snapshot.title});
           }catch(error){
             if(!ctx.lifecycle?.handleError(error)&&snapshot.peerId===collector.peerId)collector.setCacheStatus({status:'checkpoint_error',code:storageErrorCode(error)});
           }
@@ -83,6 +81,10 @@ export default {
     };
     const onStorageChange = (changes, area) => {
       if(ctx.lifecycle&&!ctx.lifecycle.check())return;
+      if(area==='local'&&collector.peerId!=null&&changes[resetKey(collector.peerId)]&&!collector.resetting){
+        const generation=changes[resetKey(collector.peerId)].newValue||null;
+        if(generation!==collector.generation){renderer.cancelExport();collector.applyReset(collector.peerId,generation);}
+      }
       if (area === 'sync' && changes.dialogs) {
         renderer.setExportFormat(Boolean(changes.dialogs.newValue?.encrypt));
         renderer.setExportOptions(changes.dialogs.newValue || {});

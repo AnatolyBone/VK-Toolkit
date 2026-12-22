@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.13.4
+
+### Added
+
+- Visible per-dialog reset button in both on-page panel and toolbar popup. Confirm before removing the local collection and incremental checkpoint; VK messages and downloaded archives remain untouched.
+- A reset clears memory and disk cache, freezes passive collection until a fresh automatic collection is started, preserves date selection, and re-scans currently rendered message rows.
+- Generation-specific session and checkpoint keys isolate stale writes and restore requests; other open tabs with the new version receive reset notifications. Legacy keys remain readable until the first reset.
+- Global saved-collection reset also invalidates generations instead of just deleting keys. Added per-peer isolation, late cross-tab save, zero-state and popup reset tests.
+
 ## 0.13.3
 
 ### Fixed

@@ -95,6 +95,7 @@ test('mount exposes the period selector immediately in the shadow panel and ZIP 
     assert.equal(attached.id,'vk-toolkit-dialogs');assert.equal(shadowChild,inner);
     assert.match(inner.innerHTML,/data-period-controls><label/);
     assert.match(inner.innerHTML,/data-export>Скачать ZIP/);
+    assert.match(inner.innerHTML,/data-reset>Сбросить сбор этого диалога/);
     assert(!inner.innerHTML.includes('data-export-wizard'));
     r.setVisible(true);assert.equal(host.hidden,false);
     r.periodControls.select.value='custom';r.periodControls.select.fire('change');

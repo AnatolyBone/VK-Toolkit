@@ -1,6 +1,7 @@
 import {PeriodControls,periodFieldsMarkup} from '../modules/dialogs/periodControls.js';
 import {resolvePeriod} from '../modules/dialogs/period.js';
-import {activeDialog,dialogCommand} from './dialogClient.js';
+import {SessionPersistence} from '../modules/dialogs/sessionPersistence.js';
+import {activeDialog,dialogCommand,resetDialog} from './dialogClient.js';
 
 const defaults = {
   modules: { dialogs: true, debug: true, photos: true, ui: true },
@@ -17,6 +18,7 @@ const activeLabel=document.querySelector('#activeDialog');
 const exportStatus=document.querySelector('#exportStatus');
 const startButton=document.querySelector('#startExport');
 const cancelButton=document.querySelector('#cancelExport');
+const resetButton=document.querySelector('#resetDialog');
 let periodControls,currentDialog=null,ready=false,busy=false,polling=false,commandGeneration=0;
 periodControls=new PeriodControls(periodRoot,()=>renderExportState());
 
@@ -28,12 +30,15 @@ function renderExportState(){
   if(!periodControls)return;
   let valid=true;try{resolvePeriod(periodControls.getOptions());}catch{valid=false;}
   const running=Boolean(currentDialog?.exporting||currentDialog?.collecting);
+  const resetting=Boolean(currentDialog?.resetting);
   const enabled=Boolean(form.elements['module.dialogs'].checked);
-  startButton.disabled=!ready||!enabled||!currentDialog||busy||running||!valid;
+  startButton.disabled=!ready||!enabled||!currentDialog||busy||running||resetting||!valid||(currentDialog?.freshRequired&&periodControls.getOptions().rangeMode==='collected');
+  resetButton.disabled=!ready||!enabled||!currentDialog||busy||running||resetting;
+  resetButton.textContent=resetting?'Сбрасываем сбор…':'Сбросить сбор этого диалога';
   startButton.textContent=form.elements['dialogs.encrypt'].checked?'Скачать VKT':'Скачать ZIP';
   cancelButton.hidden=!running;
   cancelButton.disabled=busy;
-  periodControls.setDisabled(busy||running);
+  periodControls.setDisabled(busy||running||resetting);
 }
 async function refreshDialog(){
   if(polling||busy)return;
@@ -43,7 +48,8 @@ async function refreshDialog(){
     const next=await activeDialog(chrome.tabs);
     if(generation!==commandGeneration)return;
     currentDialog=next;
-    activeLabel.textContent=currentDialog.title+' · собрано '+currentDialog.count+' сообщений'+(currentDialog.exporting?' · экспорт выполняется':currentDialog.collecting?' · идёт сбор':'');
+    if(next.freshRequired&&['incremental','collected'].includes(periodControls.getOptions().rangeMode))periodControls.setOptions({rangeMode:'all'});
+    activeLabel.textContent=currentDialog.title+' · собрано '+currentDialog.count+' сообщений'+(currentDialog.resetting?' · сброс':currentDialog.freshRequired?' · сбор сброшен':currentDialog.exporting?' · экспорт выполняется':currentDialog.collecting?' · идёт сбор':'');
     activeLabel.className='dialog-status';
   }catch(error){
     if(generation!==commandGeneration)return;
@@ -65,6 +71,17 @@ startButton.addEventListener('click',async()=>{
     if(currentDialog)currentDialog={...currentDialog,exporting:true};
     // Close the popup if the tab needs the password prompt.
     if(options.encrypt)window.close();
+  }catch(error){setExportStatus(error.message||String(error),'error');}
+  finally{busy=false;renderExportState();refreshDialog();}
+});
+resetButton.addEventListener('click',async()=>{
+  if(resetButton.disabled||!window.confirm('Сбросить локальный сбор и отметку последнего экспорта этого диалога? Сообщения ВК и скачанные архивы не удаляются.'))return;
+  const expected=currentDialog;commandGeneration++;busy=true;renderExportState();setExportStatus('Сбрасываем сбор…');
+  try{
+    const result=await resetDialog(chrome.tabs,expected);
+    currentDialog={...expected,count:0,freshRequired:true};
+    if(['incremental','collected'].includes(periodControls.getOptions().rangeMode))periodControls.setOptions({rangeMode:'all'});
+    setExportStatus(result.cleanupWarning?'Сбор сброшен. Старый кэш изолирован.':'Сбор сброшен · 0 сообщений. Выберите период и начните заново.','ok');
   }catch(error){setExportStatus(error.message||String(error),'error');}
   finally{busy=false;renderExportState();refreshDialog();}
 });
@@ -111,15 +128,17 @@ async function saveSettings(message) {
   }
   catch (error) { showError(error); return false; }
 }
-document.querySelector('#resetArchives').addEventListener('click', async () => {
+document.querySelector('#resetArchives').addEventListener('click',async()=>{
+  if(!window.confirm('Сбросить локальные сборы всех сохранённых диалогов? Скачанные архивы и сообщения ВК не удаляются.'))return;
   try{
-    // Avoid loading all large cached conversations into the popup merely to
-    // remove their keys. Current Chrome has storage.getKeys().
     const keys=typeof chrome.storage.local.getKeys==='function'?await chrome.storage.local.getKeys():Object.keys(await chrome.storage.local.get(null));
-    const sessionKeys=keys.filter(key=>key.startsWith('dialogCollectorSession:'));
-    await chrome.storage.local.remove(['dialogArchiveState',...sessionKeys]);
-    status.style.color='#72ca84';status.textContent='История экспортов и сборов сброшена';
-    setTimeout(()=>{status.textContent='';},1600);
+    const peers=new Set(keys.map(key=>key.match(/^(?:dialogCollectorSession|dialogCollectorReset|dialogArchiveCheckpoint):(-?\d+)(?::|$)/)?.[1]).filter(Boolean).map(Number));
+    const old=(await chrome.storage.local.get('dialogArchiveState')).dialogArchiveState||{};
+    for(const peer of Object.keys(old))if(/^-?\d+$/.test(peer))peers.add(Number(peer));
+    if(currentDialog?.peerId!=null)peers.add(currentDialog.peerId);
+    const repo=new SessionPersistence();
+    for(const peer of peers){const result=await repo.reset(peer);if(!result.ok)throw Error('Не удалось сбросить все сборы. Повторите операцию.');}
+    status.style.color='#72ca84';status.textContent='Все сохранённые сборы сброшены';refreshDialog();
   }catch(error){showError(error);}
 });
 async function init() {

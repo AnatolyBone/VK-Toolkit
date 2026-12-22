@@ -16,6 +16,9 @@ export class DialogCollector {
     this.cacheStatus={status:'idle'};
     this.saveBackoffUntil=0;
     this.restoreTask=null;
+    this.generation=null;
+    this.freshRequired=false;
+    this.resettingPeers=new Set();
     this.dialogTitle='';
     this.store = new MessageStore();
     this.observer = null;
@@ -29,6 +32,8 @@ export class DialogCollector {
     this.pendingHistory=0;
     this.pendingHistoryAt=0;
   }
+
+  get resetting(){return this.resettingPeers.has(this.peerId);}
 
   contextAvailable(){return this.lifecycle?.check()??true;}
 
@@ -61,11 +66,11 @@ export class DialogCollector {
     if(persist&&this.contextAvailable())return this.persistSession();
   }
 
-  requestNetworkScan(){if(this.running&&this.contextAvailable()&&this.peerId!=null)window.postMessage({type:'vk-toolkit:network-scan'},location.origin);}
-  ingestNetwork(payload) { if(!this.running||!this.contextAvailable())return;this.syncPeer(); if(payload?.peerId!=null&&Number(payload.peerId)!==this.peerId)return; if(payload?.kind==='history-state'){this.pendingHistory=Number(payload.pending)||0;this.pendingHistoryAt=Date.now();return;} this.add(parseNetworkPayload(payload)); }
-  ingestDom(root = document) { if(!this.running||!this.contextAvailable())return;this.syncPeer(); this.add(parseDomMessages(root)); }
+  requestNetworkScan(fresh=false){if(this.running&&this.contextAvailable()&&this.peerId!=null&&!this.freshRequired&&!this.resetting)window.postMessage({type:'vk-toolkit:network-scan',fresh},location.origin);}
+  ingestNetwork(payload) { if(!this.running||!this.contextAvailable())return;this.syncPeer(); if(this.freshRequired||this.resetting)return; if(payload?.peerId!=null&&Number(payload.peerId)!==this.peerId)return; if(payload?.kind==='history-state'){this.pendingHistory=Number(payload.pending)||0;this.pendingHistoryAt=Date.now();return;} this.add(parseNetworkPayload(payload)); }
+  ingestDom(root = document) { if(!this.running||!this.contextAvailable())return;this.syncPeer(); if(this.freshRequired||this.resetting)return; this.add(parseDomMessages(root)); }
   add(messages) {
-    if(!this.running||!this.contextAvailable())return 0;
+    if(!this.running||!this.contextAvailable()||this.freshRequired||this.resetting)return 0;
     const currentPeer = this.peerId;
     const relevant = messages.filter((message) => {
       if (currentPeer == null) return false;
@@ -82,7 +87,7 @@ export class DialogCollector {
 
   snapshot() {
     if(this.peerId!=null&&getPeerId()===this.peerId)this.dialogTitle=getDialogTitle()||this.dialogTitle;
-    return { peerId: this.peerId, title: this.dialogTitle, cache:{...this.cacheStatus}, messages: recoverCalendarDays(this.store.values()), stats: this.store.stats(), collection: { ...this.collection }, restored: this.restored };
+    return { peerId: this.peerId, generation:this.generation, freshRequired:this.freshRequired, resetting:this.resetting, title: this.dialogTitle, cache:{...this.cacheStatus}, messages: recoverCalendarDays(this.store.values()), stats: this.store.stats(), collection: { ...this.collection }, restored: this.restored };
   }
 
   syncPeer() {
@@ -92,7 +97,7 @@ export class DialogCollector {
     if (this.collection.active) this.cancel();
     ++this.runToken;
     if (this.peerId != null && this.store.messages.size) this.persistSession();
-    this.peerId=peerId;this.pendingHistory=0;this.pendingHistoryAt=0;this.dialogTitle=getDialogTitle()||'';
+    this.peerId=peerId;this.generation=null;this.freshRequired=false;this.pendingHistory=0;this.pendingHistoryAt=0;this.dialogTitle=getDialogTitle()||'';
     this.saveBackoffUntil=0;this.setCacheStatus({status:'idle'});
     this.store.clear();
     this.collection = idleCollection();
@@ -108,11 +113,13 @@ export class DialogCollector {
     const result=await this.persistence.load(peerId);
     if(!this.running||token!==this.restoreToken||peerId!==this.peerId||!this.contextAvailable())return;
     if(!result.ok){
+      if(result.code==='stale_generation'){this.applyReset(peerId,result.generation);return;}
       if(result.code!=='context_invalidated')this.setCacheStatus({status:'restore_error',code:result.code});
       return;
     }
+    this.generation=result.generation||null;
     const saved=result.saved;
-    if(!Array.isArray(saved?.messages))return;
+    if(!Array.isArray(saved?.messages)){if(this.generation)this.applyReset(peerId,this.generation,{force:true});return;}
     const added=this.store.addMany(validCachedMessages(saved,peerId));
     this.restored=added>0;
     this.setCacheStatus({status:'saved',count:saved.messages.length,savedAt:saved.savedAt});
@@ -125,18 +132,20 @@ export class DialogCollector {
   }
 
   schedulePersist(){
-    if(!this.running||!this.contextAvailable()||this.saveTimer!=null)return;
+    if(!this.running||!this.contextAvailable()||this.saveTimer!=null||this.freshRequired||this.resetting)return;
     const wait=Math.max(SAVE_INTERVAL_MS,this.saveBackoffUntil-Date.now());
     this.saveTimer=setTimeout(()=>{this.saveTimer=null;void this.persistSession();},wait);
   }
 
   async persistSession(){
     clearTimeout(this.saveTimer);this.saveTimer=null;
-    if(!this.contextAvailable()||this.peerId==null||!this.store.messages.size)return;
+    if(!this.contextAvailable()||this.peerId==null||!this.store.messages.size||this.freshRequired||this.resetting)return;
     const peerId=this.peerId,token=this.restoreToken;
-    const snapshot={peerId,title:this.dialogTitle,savedAt:new Date().toISOString(),dateSchema:1,collectionSchema:2,reachedStart:Boolean(this.collection.reachedStart),messages:this.store.values()};
+    const snapshot={peerId,generation:this.generation,title:this.dialogTitle,savedAt:new Date().toISOString(),dateSchema:1,collectionSchema:2,reachedStart:Boolean(this.collection.reachedStart),messages:this.store.values()};
     const result=await this.persistence.save(snapshot);
     if(peerId!==this.peerId||token!==this.restoreToken||!this.contextAvailable())return;
+    if(result.code==='stale_generation'){this.applyReset(peerId,result.generation);return result;}
+    if(result.code==='reset_in_progress')return result;
     if(result.ok){
       this.saveBackoffUntil=0;
       this.setCacheStatus({status:'saved',count:result.count,savedAt:result.savedAt});
@@ -151,6 +160,41 @@ export class DialogCollector {
     return result;
   }
 
+  // Clear only the selected peer, including pending restore/scroll work.
+  applyReset(peerId,generation,{force=false,cleanupWarning=false}={}){
+    if(peerId!==this.peerId||(!force&&(this.generation===generation||this.resetting)))return false;
+    ++this.restoreToken;++this.runToken;
+    clearTimeout(this.saveTimer);this.saveTimer=null;this.saveBackoffUntil=0;
+    this.generation=generation||null;this.freshRequired=true;this.restored=false;
+    this.pendingHistory=0;this.pendingHistoryAt=0;this.store.clear();
+    this.collection={...idleCollection(),status:'reset'};
+    this.restoreTask=null;this.setCacheStatus({status:cleanupWarning?'reset_cleanup':'idle'});
+    this.events.emit('dialogs:collecting',{...this.collection});
+    this.events.emit('dialogs:progress',this.store.stats());
+    return true;
+  }
+  async resetCurrent(expectedPeer=this.peerId){
+    if(!this.running||!this.contextAvailable())throw Error('Обновите страницу VK (F5).');
+    this.syncPeer();
+    if(expectedPeer==null||this.peerId!==expectedPeer)throw Error('Открыт другой диалог.');
+    if(this.collection.active||this.resetting)throw Error('Сначала остановите текущий сбор.');
+    this.resettingPeers.add(expectedPeer);
+    ++this.restoreToken;clearTimeout(this.saveTimer);this.saveTimer=null;
+    this.events.emit('dialogs:resetting',{active:true,peerId:expectedPeer});
+    try{
+      const result=await this.persistence.reset(expectedPeer);
+      if(!result.ok){
+        if(this.peerId===expectedPeer){this.restoreTask=this.restoreSession(expectedPeer,++this.restoreToken);this.schedulePersist();}
+        throw Error('Не удалось сбросить локальный сбор. Повторите после обновления страницы.');
+      }
+      if(this.peerId===expectedPeer)this.applyReset(expectedPeer,result.generation,{force:true,cleanupWarning:result.cleanupWarning});
+      return result;
+    }finally{
+      this.resettingPeers.delete(expectedPeer);
+      this.events.emit('dialogs:resetting',{active:false,peerId:expectedPeer});
+    }
+  }
+
   async collectFullHistory() {
     try { return await this.collectForExport(resolvePeriod({rangeMode:'all'})); } catch(error) { if(error.name!=='AbortError') throw error; return this.snapshot(); }
   }
@@ -162,7 +206,11 @@ export class DialogCollector {
     await this.restoreTask;
     if(!this.contextAvailable()||requestedPeer!==this.peerId||signal?.aborted)throw Object.assign(new Error('Сбор истории отменён'),{name:'AbortError'});
     if (this.peerId == null) throw new Error('Откройте нужный диалог VK');
-    if (this.collection.active) throw new Error('Сбор истории уже выполняется');
+    if (this.collection.active||this.resetting) throw new Error('Сбор или сброс истории уже выполняется');
+    if(this.freshRequired){
+      if(!scope.autoCollect)throw Error('После сброса выберите период с автоматическим сбором.');
+      this.freshRequired=false;this.requestNetworkScan(true);
+    }
     if (!scope.autoCollect) {
       this.ingestDom();
       return {...this.snapshot(),collection:{...this.collection,termination:'collected_only',cancelled:false,active:false,verifiedFromServer:false}};

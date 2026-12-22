@@ -28,7 +28,7 @@
     window.postMessage({ type: 'vk-toolkit:network-response', payload: { url: String(url), text, peerId } }, location.origin);
   };
 
-  const scanned = new WeakMap();
+  let scanned = new WeakMap();
   const ROWS='.ConvoHistory__messageBlock,[data-cmid],[data-conversation-message-id],[data-message-id],.im-mess[data-msgid]';
   const CONTEXT='[class*=ReplyMessage],[class*=ForwardedMessage],[class*=QuotedMessage],[data-testid*=reply],[data-testid*=forwarded]';
   const compactRelated = (value, depth = 0) => {
@@ -101,7 +101,7 @@
 
   const scanExisting = () => document.querySelectorAll(ROWS).forEach(scanReactMessage);
   let scanTimer;
-  const requestScan=event=>{if(event.source!==window||event.origin!==location.origin||event.data?.type!=='vk-toolkit:network-scan')return;publishState();clearTimeout(scanTimer);scanTimer=setTimeout(scanExisting,80);};
+  const requestScan=event=>{if(event.source!==window||event.origin!==location.origin||event.data?.type!=='vk-toolkit:network-scan')return;if(event.data.fresh)scanned=new WeakMap();publishState();clearTimeout(scanTimer);scanTimer=setTimeout(scanExisting,80);};
   window.addEventListener('message',requestScan);
   const reactObserver = new MutationObserver((mutations) => {
     for (const mutation of mutations) for (const added of mutation.addedNodes) {
