@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.3
+
+### Fixed
+
+- Request Chrome unlimitedStorage to remove the standard local-storage quota for large dialog sessions. Preserve existing collectors and keys; no new host permissions.
+- Serialize and coalesce local session writes per conversation and merge with persisted records before saving. Save at most every five seconds during ordinary collection, flush on peer change/completion, and back off after storage errors. Keep in-memory data exportable when cache persistence fails.
+- Detect invalidated extension contexts; stop stale runtime, observers, network hooks, collection and media requests without repeated storage errors. Offer reload notice; refreshing all VK tabs is still required after updating.
+- Report cache/restore/checkpoint failures in the UI and diagnostics, avoid reading all saved sessions when resetting on current Chrome, preserve successful ZIP result when a checkpoint cannot be saved.
+- Added quota, large-cache, queued-write, migration, collector and context-cleanup regression tests.
+
 ## 0.13.2
 
 ### Fixed

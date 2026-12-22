@@ -1,11 +1,16 @@
 export class Storage {
+  constructor(lifecycle){this.lifecycle=lifecycle;}
+  async call(fn){
+    this.lifecycle?.require();
+    try{return await fn();}catch(error){this.lifecycle?.handleError(error);throw error;}
+  }
   async get(key, fallback = null) {
-    const result = await chrome.storage.sync.get(key);
+    const result = await this.call(()=>chrome.storage.sync.get(key));
     return result[key] ?? fallback;
   }
 
   async set(key, value) {
-    await chrome.storage.sync.set({ [key]: value });
+    await this.call(()=>chrome.storage.sync.set({[key]:value}));
     return value;
   }
 
@@ -15,6 +20,6 @@ export class Storage {
   }
 
   async remove(key) {
-    await chrome.storage.sync.remove(key);
+    await this.call(()=>chrome.storage.sync.remove(key));
   }
 }

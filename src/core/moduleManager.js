@@ -1,3 +1,4 @@
+import {removeExtensionListener} from './lifecycle.js';
 const MODULES_KEY = 'modules';
 
 export class ModuleManager {
@@ -29,16 +30,21 @@ export class ModuleManager {
   isEnabled(id) { this.require(id); return this.active.has(id); }
 
   async enable(id, persist = true) {
+    if(this.context.lifecycle&&!this.context.lifecycle.check())return;
     const module = this.require(id);
     if (!this.started) { if (persist) await this.saveState(id, true); return; }
     if (this.active.has(id)) { if (persist) await this.saveState(id, true); return; }
     try {
       await module.init({ ...this.context, moduleId: id, manager: this });
+      if(!this.started||(this.context.lifecycle&&!this.context.lifecycle.check())){await module.destroy();return;}
       this.active.add(id);
       if (persist) await this.saveState(id, true);
       this.context.events.emit('module:enabled', { id });
-    } catch (error) {
-      this.context.logger.child(id).error('Failed to initialize', error);
+    } catch(error) {
+      const invalidated=this.context.lifecycle?.handleError(error);
+      try{await module.destroy();}catch{}
+      this.active.delete(id);
+      if(!invalidated)this.context.logger.child(id).error('Failed to initialize',error);
     }
   }
 
@@ -55,19 +61,24 @@ export class ModuleManager {
   }
 
   async start() {
-    if (this.started) return;
+    if(this.started||(this.context.lifecycle&&!this.context.lifecycle.check()))return;
     this.started = true;
     chrome.storage.onChanged.addListener(this.onStorageChange);
     const settings = await this.settings();
     for (const [id, enabled] of Object.entries(settings)) {
+      if(!this.started||(this.context.lifecycle&&!this.context.lifecycle.check()))break;
       if (enabled) await this.enable(id, false);
     }
   }
 
   async destroy() {
-    chrome.storage.onChanged.removeListener(this.onStorageChange);
-    for (const id of [...this.active].reverse()) await this.disable(id, false);
-    this.started = false;
+    this.started=false;
+    try{removeExtensionListener(()=>chrome.storage.onChanged,this.onStorageChange);}catch(error){this.context.logger.debug('Could not remove storage listener',error);}
+    // Invalid Chrome APIs must not prevent the other modules from stopping
+    // their intervals/observers and removing injected DOM.
+    for(const id of [...this.active].reverse()){
+      try{await this.disable(id,false);}catch(error){if(!this.context.lifecycle?.handleError(error))this.context.logger.debug('Module cleanup failed',id,error);}
+    }
   }
 
   async saveState(id, enabled) {
@@ -76,6 +87,7 @@ export class ModuleManager {
   }
 
   onStorageChange(changes, area) {
+    if(!this.started||(this.context.lifecycle&&!this.context.lifecycle.check()))return;
     if (area !== 'sync' || !changes[MODULES_KEY]) return;
     const previous = changes[MODULES_KEY].oldValue || {};
     const current = changes[MODULES_KEY].newValue || {};

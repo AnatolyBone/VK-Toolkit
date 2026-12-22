@@ -64,9 +64,11 @@ export class DialogRenderer {
         [data-health]{font-size:11px;color:#a8afb8;margin:7px 0;overflow-wrap:anywhere}
         [data-health][data-state="ok"]{color:#72ca84}
         [data-health][data-state="warn"]{color:#e5ae55}
+        [data-cache-status]{display:block;color:#9eb0c4;font-size:11px;margin:6px 0;overflow-wrap:anywhere}
+        [data-cache-status][data-state="warn"]{color:#e5ae55}
         .error{font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;margin-top:6px}
       </style>
-      <header><span>VK Toolkit · Экспорт <small>0.13.2</small></span><small data-dialog-title>Откройте диалог</small></header>
+      <header><span>VK Toolkit · Экспорт <small>0.13.3</small></span><small data-dialog-title>Откройте диалог</small></header>
       <div data-period-controls>${periodFieldsMarkup()}</div>
       <label class="check"><input data-wizard-media type="checkbox" checked> Скачать вложения в архив</label>
       <label class="check"><input data-wizard-encrypt type="checkbox"> Зашифровать архив паролем</label>
@@ -79,6 +81,7 @@ export class DialogRenderer {
         <button type="button" data-stop title="Остановить сбор">Стоп</button>
         <button type="button" data-cancel-export>Отменить экспорт</button>
       </div>
+      <small data-cache-status hidden role="status"></small>
       <div class="error" hidden role="alert"></div>
       <details>
         <summary>Статистика и ручной сбор</summary>
@@ -103,6 +106,7 @@ export class DialogRenderer {
     this.mediaInput.addEventListener('change',()=>{this.mediaTouched=true;this.refreshControls();});
     this.encryptInput.addEventListener('change',()=>{this.encryptTouched=true;this.refreshControls();});
     this.unsubscribers.push(this.collector.events.on('dialogs:progress',stats=>this.update(stats)));
+    this.unsubscribers.push(this.collector.events.on('dialogs:cache',status=>this.showCacheStatus(status)));
     this.unsubscribers.push(this.collector.events.on('dialogs:collecting',state=>{
       if(!this.root)return;
       this.root.toggleAttribute('data-collecting',state.active);
@@ -114,6 +118,7 @@ export class DialogRenderer {
       this.refreshControls();
     }));
     this.update(this.collector.store.stats());
+    this.showCacheStatus(this.collector.cacheStatus);
   }
 
   readOptions() {
@@ -258,6 +263,19 @@ export class DialogRenderer {
     else if(collection?.status==='period-complete'){health.dataset.state='ok';health.textContent='Граница выбранного периода пройдена';}
     else if(collection?.status==='stable'){health.dataset.state='warn';health.textContent='Сбор завершён · полнота не подтверждена'+(collection.oldestVisibleDate?' · дошли до '+new Date(collection.oldestVisibleDate).toLocaleDateString('ru-RU'):'');}
     else health.textContent=stats.count?`Собрано ${stats.count} сообщений`:'Сбор ещё не запускался';
+  }
+  showCacheStatus(status){
+    if(!this.root)return;
+    const node=this.root.querySelector('[data-cache-status]');
+    const descriptions={
+      quota:'Кэш не сохранён: хранилище переполнено. Освободите место. ZIP доступен; не закрывайте вкладку до экспорта.',
+      save_error:'Кэш не сохранён. Повторим позже. ZIP доступен; не закрывайте вкладку до экспорта.',
+      restore_error:'Не удалось восстановить сохранённую историю. Повторите сбор; старый кэш не удалён.',
+      checkpoint_error:'Архив скачан, но точка инкрементального экспорта не сохранена. Следующий экспорт может захватить повторные сообщения.'
+    };
+    node.hidden=!descriptions[status?.status];
+    node.dataset.state='warn';
+    node.textContent=descriptions[status?.status]||'';
   }
   showError(message){if(!this.root)return;const node=this.root.querySelector('.error');node.textContent=message;node.hidden=!message;}
   setVisible(visible){if(this.host){this.host.hidden=!visible;if(visible)this.update(this.collector.store.stats());}}

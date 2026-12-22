@@ -1,3 +1,4 @@
+import {removeExtensionListener} from '../../core/lifecycle.js';
 import { DebugOverlay } from './overlay.js';
 
 let overlay = null;
@@ -14,5 +15,5 @@ export default {
     storageListener = (changes, area) => { if (area === 'sync' && changes.debug) apply(changes.debug.newValue?.showMessageIds ?? true); };
     chrome.storage.onChanged.addListener(storageListener);
   },
-  destroy() { overlay?.unmount(); overlay = null; if (storageListener) chrome.storage.onChanged.removeListener(storageListener); storageListener = null; },
+  destroy() { overlay?.unmount(); overlay = null; if (storageListener) removeExtensionListener(()=>chrome.storage.onChanged,storageListener); storageListener = null; },
 };

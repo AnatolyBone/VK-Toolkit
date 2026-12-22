@@ -1,3 +1,4 @@
+import {isContextInvalidated} from '../../core/lifecycle.js';
 import { encryptBytes } from '../../core/encryption.js';
 import { analyzeCmids } from './dedupe.js';
 import { resolvePeriod, selectMessages, periodReport, isDatePeriod, messageTime } from './period.js';
@@ -109,7 +110,7 @@ function buildDateDiagnostics(snapshot,period){
     if(m.datePrecision==='day')group.dateOnly++;if(m.dateSource==='cmid-neighbors')group.recovered++;
   }
   const stats=analyzeCmids(snapshot.messages);
-  return {version:'0.13.2',collectedCount:period.collectedCount,selectedCount:period.selectedCount,withoutDate:period.collectedRange.undated,selectedRecovered:period.recoveredCalendarDays,bySource:groups,cmid:{count:stats.segments.reduce((n,s)=>n+s.count,0),missingCount:stats.missingTotal,unverifiedLargeGaps:stats.uncollected},collection:{termination:snapshot.collection?.termination||null,newestSettled:Boolean(snapshot.collection?.newestSettled),steps:snapshot.collection?.iteration||0,retryCount:snapshot.collection?.retryCount||0,oldestVisibleDate:snapshot.collection?.oldestVisibleDate||null,topReached:Boolean(snapshot.collection?.topReached)},requestedDates:{from:period.dateFrom,to:period.dateTo},actualDates:{earliest:period.actualRange.earliest,latest:period.actualRange.latest}};
+  return {version:'0.13.3',collectedCount:period.collectedCount,selectedCount:period.selectedCount,withoutDate:period.collectedRange.undated,selectedRecovered:period.recoveredCalendarDays,bySource:groups,cmid:{count:stats.segments.reduce((n,s)=>n+s.count,0),missingCount:stats.missingTotal,unverifiedLargeGaps:stats.uncollected},collection:{termination:snapshot.collection?.termination||null,newestSettled:Boolean(snapshot.collection?.newestSettled),steps:snapshot.collection?.iteration||0,retryCount:snapshot.collection?.retryCount||0,oldestVisibleDate:snapshot.collection?.oldestVisibleDate||null,topReached:Boolean(snapshot.collection?.topReached)},requestedDates:{from:period.dateFrom,to:period.dateTo},actualDates:{earliest:period.actualRange.earliest,latest:period.actualRange.latest},cache:{status:snapshot.cache?.status||null,code:snapshot.cache?.code||null}};
 }
 
 export function filterMessagesByRange(messages, settings = {}) {
@@ -144,7 +145,8 @@ async function archiveManifest(snapshot, entries, media) {
       retryCount:snapshot.collection?.retryCount||0,
       oldestVisibleDate:snapshot.collection?.oldestVisibleDate||null,
       unverifiedCmidGaps:snapshot.collection?.unverifiedGaps||0,
-      verifiedFromServer:false
+      verifiedFromServer:false,
+      cacheStatus:snapshot.cache?.status||null,cacheError:snapshot.cache?.code||null
     },
     messages: {
       count: snapshot.stats.count,
@@ -342,7 +344,7 @@ async function appendMedia(entries, messages, folder, logger, onProgress, signal
       report.downloaded++;
       report.totalBytes += data.length;
       report.files.push({ ...reference, path, bytes: data.length, contentType });
-    } catch (error) { report.unavailable.push({ ...reference, reason: error.message || String(error) }); logger?.warn('Media was left as a link', reference.url, error); }
+    } catch (error) { if(signal?.aborted||error.name==='AbortError'||isContextInvalidated(error))throw abortError(); report.unavailable.push({ ...reference, reason: error.message || String(error) }); logger?.warn('Media was left as a link', reference.url, error); }
     progress(index + 1);
   }
   return report;
@@ -390,7 +392,7 @@ async function fetchMediaWithRetry(url, attempts, signal, onRetry) {
   for (let attempt = 1; attempt <= attempts; attempt++) {
     throwIfAborted(signal);
     try { return await fetchMedia(url, signal); }
-    catch (error) { if (signal?.aborted) throw abortError(); lastError = error; if (attempt < attempts) { onRetry?.(attempt, error); await new Promise((resolve) => setTimeout(resolve, attempt * 500)); } }
+    catch (error) { if (signal?.aborted||isContextInvalidated(error)||error.name==='AbortError') throw abortError(); lastError = error; if (attempt < attempts) { onRetry?.(attempt, error); await new Promise((resolve) => setTimeout(resolve, attempt * 500)); } }
   }
   throw new Error(`Не удалось скачать после ${attempts} попыток: ${lastError?.message || lastError}`);
 }
@@ -398,13 +400,13 @@ async function fetchMediaWithRetry(url, attempts, signal, onRetry) {
 async function fetchMedia(url, signal) {
   throwIfAborted(signal);
   const requestId = crypto.randomUUID();
-  const cancel = () => chrome.runtime.sendMessage({ type: 'media:cancel', requestId }).catch(() => {});
+  const cancel=()=>runtimeBestEffort({type:'media:cancel',requestId});
   signal?.addEventListener('abort', cancel, { once: true });
   let meta;
   try { meta = await chrome.runtime.sendMessage({ type: 'media:fetch', url, requestId }); }
   finally { signal?.removeEventListener('abort', cancel); }
   if (signal?.aborted) {
-    if (meta?.token) chrome.runtime.sendMessage({ type: 'media:release', token: meta.token }).catch(() => {});
+    if (meta?.token) runtimeBestEffort({type:'media:release',token:meta.token});
     throw abortError();
   }
   if (!meta?.ok) throw new Error(meta?.error || 'Не удалось загрузить медиа');
@@ -420,9 +422,11 @@ async function fetchMedia(url, signal) {
     }
     return { data: output, contentType: meta.contentType };
   } finally {
-    chrome.runtime.sendMessage({ type: 'media:release', token: meta.token }).catch(() => {});
+    runtimeBestEffort({type:'media:release',token:meta.token});
   }
 }
+
+async function runtimeBestEffort(message){try{await chrome.runtime.sendMessage(message);}catch{}}
 
 function throwIfAborted(signal) { if (signal?.aborted) throw abortError(); }
 function abortError() { const error = new Error('Экспорт отменён'); error.name = 'AbortError'; return error; }

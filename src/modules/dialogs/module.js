@@ -6,6 +6,8 @@ import { getPeerId, isMessagesPage } from './parser.js';
 
 import { resolvePeriod } from './period.js';
 import { createDialogMessageHandler } from './popupBridge.js';
+import {removeExtensionListener} from '../../core/lifecycle.js';
+import {storageErrorCode} from './sessionPersistence.js';
 
 let state = null;
 
@@ -17,10 +19,11 @@ export default {
 
   init(ctx) {
     const logger = ctx.logger.child('dialogs');
-    const collector = new DialogCollector({ logger, events: ctx.events });
+    const collector = new DialogCollector({ logger, events: ctx.events, lifecycle:ctx.lifecycle });
     const network = new DialogNetwork((payload) => collector.ingestNetwork(payload), logger);
     let exportInProgress = false;
     const exportCurrent = async (onProgress, signal, overrides = {}) => {
+      ctx.lifecycle?.require();
       if (exportInProgress) throw new Error('Экспорт уже выполняется');
       exportInProgress = true;
       try {
@@ -45,15 +48,24 @@ export default {
         if (signal?.aborted || peer !== getPeerId() || snapshot.peerId !== peer || snapshot.collection.cancelled) {
           const error = new Error('Экспорт отменён или открыт другой диалог'); error.name='AbortError'; throw error;
         }
-        const local = await chrome.storage.local.get('dialogArchiveState');
-        const previous = local.dialogArchiveState?.[snapshot.peerId] || {};
+        // Non-incremental exports don't depend on checkpoint storage reads.
+        const previous=settings.incremental?(await chrome.storage.local.get('dialogArchiveState')).dialogArchiveState?.[snapshot.peerId]||{}:{};
         const result = await exportDialog(snapshot, { logger, settings, password, onProgress, signal, incrementalFrom: settings.incremental ? previous.lastCmid : null });
         if (result.maxCmid != null && ['all','incremental'].includes(scope.mode) && snapshot.collection.reachedStart && snapshot.collection.newestSettled && !snapshot.collection.unverifiedGaps) {
-          // Re-read before writing to preserve updates from other tabs.
-          const current = (await chrome.storage.local.get('dialogArchiveState')).dialogArchiveState || {};
-          const lastCmid = Math.max(current[snapshot.peerId]?.lastCmid || 0,result.maxCmid);
-          await chrome.storage.local.set({ dialogArchiveState: { ...current, [snapshot.peerId]: { lastCmid, exportedAt: new Date().toISOString(), title: snapshot.title } } });
+          try{
+            // The archive was already generated. A failed checkpoint must not
+            // turn that successful download into a failed export.
+            ctx.lifecycle?.require();
+            const current=(await chrome.storage.local.get('dialogArchiveState')).dialogArchiveState||{};
+            const lastCmid=Math.max(current[snapshot.peerId]?.lastCmid||0,result.maxCmid);
+            await chrome.storage.local.set({dialogArchiveState:{...current,[snapshot.peerId]:{lastCmid,exportedAt:new Date().toISOString(),title:snapshot.title}}});
+          }catch(error){
+            if(!ctx.lifecycle?.handleError(error)&&snapshot.peerId===collector.peerId)collector.setCacheStatus({status:'checkpoint_error',code:storageErrorCode(error)});
+          }
         }
+      } catch(error){
+        if(ctx.lifecycle?.handleError(error))throw Object.assign(new Error('Расширение обновилось. Перезагрузите страницу VK (F5).'),{name:'AbortError'});
+        throw error;
       } finally { exportInProgress = false; }
     };
     const renderer = new DialogRenderer({
@@ -65,43 +77,46 @@ export default {
     });
     const updateExportFormat = async () => {
       const settings = await ctx.storage.get('dialogs', { encrypt: false });
+      if(ctx.lifecycle&&!ctx.lifecycle.check())return;
       renderer.setExportFormat(Boolean(settings.encrypt));
       renderer.setExportOptions(settings);
     };
     const onStorageChange = (changes, area) => {
+      if(ctx.lifecycle&&!ctx.lifecycle.check())return;
       if (area === 'sync' && changes.dialogs) {
         renderer.setExportFormat(Boolean(changes.dialogs.newValue?.encrypt));
         renderer.setExportOptions(changes.dialogs.newValue || {});
       }
     };
-    const refresh = () => { collector.syncPeer(); renderer.setVisible(isMessagesPage() && Boolean(getPeerId())); };
+    const refresh = () => { if(ctx.lifecycle&&!ctx.lifecycle.check())return; collector.syncPeer(); renderer.setVisible(isMessagesPage() && Boolean(getPeerId())); };
 
     const onMessage=createDialogMessageHandler({extensionId:chrome.runtime.id,collector,renderer,readPeer:getPeerId,isMessagesPage,refresh});
+    state={collector,network,renderer,refresh,refreshTimer:null,onStorageChange,onMessage,lifecycle:ctx.lifecycle};
     network.start();
     collector.start();
     renderer.mount();
-    updateExportFormat();
+    updateExportFormat().catch(error=>{if(!ctx.lifecycle?.handleError(error))renderer.showError(error.message||String(error));});
     chrome.storage.onChanged.addListener(onStorageChange);
     chrome.runtime.onMessage.addListener(onMessage);
     refresh();
     const refreshTimer = setInterval(refresh, 1000);
     window.addEventListener('popstate', refresh);
     window.addEventListener('hashchange', refresh);
-    state = { collector, network, renderer, refresh, refreshTimer, onStorageChange, onMessage };
+    if(state?.collector===collector)state.refreshTimer=refreshTimer;else clearInterval(refreshTimer);
     logger.info('Initialized');
   },
 
-  destroy() {
-    if (!state) return;
-    state.network.stop();
-    state.collector.stop();
-    state.renderer.unmount();
-    chrome.storage.onChanged.removeListener(state.onStorageChange);
-    chrome.runtime.onMessage.removeListener(state.onMessage);
-    window.removeEventListener('popstate', state.refresh);
-    window.removeEventListener('hashchange', state.refresh);
-    clearInterval(state.refreshTimer);
-    state = null;
+  async destroy() {
+    if(!state)return;
+    const old=state;state=null;
+    clearInterval(old.refreshTimer);
+    window.removeEventListener('popstate',old.refresh);
+    window.removeEventListener('hashchange',old.refresh);
+    old.renderer.unmount();
+    old.network.stop();
+    const saved=old.collector.stop({persist:!old.lifecycle?.invalidated});
+    removeExtensionListener(()=>chrome.storage.onChanged,old.onStorageChange);
+    removeExtensionListener(()=>chrome.runtime.onMessage,old.onMessage);
+    await saved;
   },
 };
-

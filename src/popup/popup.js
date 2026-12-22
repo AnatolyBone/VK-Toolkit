@@ -112,11 +112,15 @@ async function saveSettings(message) {
   catch (error) { showError(error); return false; }
 }
 document.querySelector('#resetArchives').addEventListener('click', async () => {
-  const saved = await chrome.storage.local.get(null);
-  const sessionKeys = Object.keys(saved).filter((key) => key.startsWith('dialogCollectorSession:'));
-  await chrome.storage.local.remove(['dialogArchiveState', ...sessionKeys]);
-  status.style.color = '#72ca84'; status.textContent = 'История экспортов и сборов сброшена';
-  setTimeout(() => { status.textContent = ''; }, 1600);
+  try{
+    // Avoid loading all large cached conversations into the popup merely to
+    // remove their keys. Current Chrome has storage.getKeys().
+    const keys=typeof chrome.storage.local.getKeys==='function'?await chrome.storage.local.getKeys():Object.keys(await chrome.storage.local.get(null));
+    const sessionKeys=keys.filter(key=>key.startsWith('dialogCollectorSession:'));
+    await chrome.storage.local.remove(['dialogArchiveState',...sessionKeys]);
+    status.style.color='#72ca84';status.textContent='История экспортов и сборов сброшена';
+    setTimeout(()=>{status.textContent='';},1600);
+  }catch(error){showError(error);}
 });
 async function init() {
   const saved = await chrome.storage.sync.get(Object.keys(defaults));

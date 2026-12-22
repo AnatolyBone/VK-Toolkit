@@ -3,13 +3,20 @@ import { findMessageContainer, historyLoading, getDialogTitle, getPeerId, parseD
 
 import { contains, resolvePeriod, recoverCalendarDays } from './period.js';
 import { walkHistory } from './history.js';
+import {SessionPersistence,validCachedMessages,SAVE_INTERVAL_MS,SAVE_ERROR_BACKOFF_MS} from './sessionPersistence.js';
 
 const idleCollection = () => ({ active:false,paused:false,cancelled:false,reachedStart:false,iteration:0,unchanged:0,status:'idle',termination:null,newestSettled:false,verifiedFromServer:false });
 
 export class DialogCollector {
-  constructor({ logger, events }) {
+  constructor({ logger, events, lifecycle, persistence }) {
     this.logger = logger;
     this.events = events;
+    this.lifecycle=lifecycle;
+    this.persistence=persistence||new SessionPersistence({lifecycle});
+    this.cacheStatus={status:'idle'};
+    this.saveBackoffUntil=0;
+    this.restoreTask=null;
+    this.dialogTitle='';
     this.store = new MessageStore();
     this.observer = null;
     this.running = false;
@@ -23,12 +30,21 @@ export class DialogCollector {
     this.pendingHistoryAt=0;
   }
 
+  contextAvailable(){return this.lifecycle?.check()??true;}
+
+  setCacheStatus(status){
+    if(this.cacheStatus.status===status.status&&this.cacheStatus.count===status.count&&this.cacheStatus.code===status.code&&this.cacheStatus.savedAt===status.savedAt)return;
+    this.cacheStatus=status;this.events.emit('dialogs:cache',{...status});
+  }
+
   start() {
+    if(!this.contextAvailable())return;
     this.running = true;
     this.syncPeer();
     this.ingestDom();
     this.requestNetworkScan();
     this.observer = new MutationObserver((mutations) => {
+      if(!this.running||!this.contextAvailable())return;
       const rows=new Set();
       for(const mutation of mutations)for(const node of mutation.addedNodes){
         if(node.nodeType!==Node.ELEMENT_NODE)continue;
@@ -39,12 +55,17 @@ export class DialogCollector {
     this.observer.observe(document.documentElement, { childList: true, subtree: true });
   }
 
-  stop() { this.running = false; this.cancel(); this.observer?.disconnect(); clearTimeout(this.saveTimer); this.persistSession(); }
+  stop({persist=true}={}) {
+    this.running=false;this.cancel();++this.runToken;this.observer?.disconnect();this.observer=null;
+    clearTimeout(this.saveTimer);this.saveTimer=null;
+    if(persist&&this.contextAvailable())return this.persistSession();
+  }
 
-  requestNetworkScan(){if(this.peerId!=null)window.postMessage({type:'vk-toolkit:network-scan'},location.origin);}
-  ingestNetwork(payload) { this.syncPeer(); if(payload?.peerId!=null&&Number(payload.peerId)!==this.peerId)return; if(payload?.kind==='history-state'){this.pendingHistory=Number(payload.pending)||0;this.pendingHistoryAt=Date.now();return;} this.add(parseNetworkPayload(payload)); }
-  ingestDom(root = document) { this.syncPeer(); this.add(parseDomMessages(root)); }
+  requestNetworkScan(){if(this.running&&this.contextAvailable()&&this.peerId!=null)window.postMessage({type:'vk-toolkit:network-scan'},location.origin);}
+  ingestNetwork(payload) { if(!this.running||!this.contextAvailable())return;this.syncPeer(); if(payload?.peerId!=null&&Number(payload.peerId)!==this.peerId)return; if(payload?.kind==='history-state'){this.pendingHistory=Number(payload.pending)||0;this.pendingHistoryAt=Date.now();return;} this.add(parseNetworkPayload(payload)); }
+  ingestDom(root = document) { if(!this.running||!this.contextAvailable())return;this.syncPeer(); this.add(parseDomMessages(root)); }
   add(messages) {
+    if(!this.running||!this.contextAvailable())return 0;
     const currentPeer = this.peerId;
     const relevant = messages.filter((message) => {
       if (currentPeer == null) return false;
@@ -60,57 +81,74 @@ export class DialogCollector {
   }
 
   snapshot() {
-    return { peerId: this.peerId, title: getDialogTitle(), messages: recoverCalendarDays(this.store.values()), stats: this.store.stats(), collection: { ...this.collection }, restored: this.restored };
+    if(this.peerId!=null&&getPeerId()===this.peerId)this.dialogTitle=getDialogTitle()||this.dialogTitle;
+    return { peerId: this.peerId, title: this.dialogTitle, cache:{...this.cacheStatus}, messages: recoverCalendarDays(this.store.values()), stats: this.store.stats(), collection: { ...this.collection }, restored: this.restored };
   }
 
   syncPeer() {
+    if(!this.running||!this.contextAvailable())return;
     const peerId = getPeerId();
     if (peerId === this.peerId) return;
     if (this.collection.active) this.cancel();
     ++this.runToken;
     if (this.peerId != null && this.store.messages.size) this.persistSession();
-    this.peerId = peerId;this.pendingHistory=0;this.pendingHistoryAt=0;
+    this.peerId=peerId;this.pendingHistory=0;this.pendingHistoryAt=0;this.dialogTitle=getDialogTitle()||'';
+    this.saveBackoffUntil=0;this.setCacheStatus({status:'idle'});
     this.store.clear();
     this.collection = idleCollection();
     this.events.emit('dialogs:collecting',{...this.collection});
     this.restored = false;
     this.events.emit('dialogs:progress', this.store.stats());
     this.logger.info('Active peer changed', peerId);
-    this.restoreSession(peerId, ++this.restoreToken);
+    this.restoreTask=this.restoreSession(peerId, ++this.restoreToken);
   }
 
-  async restoreSession(peerId, token) {
-    if (peerId == null) return;
-    try {
-      const key = sessionKey(peerId);
-      const saved = (await chrome.storage.local.get(key))[key];
-      if (!this.running || token !== this.restoreToken || peerId !== this.peerId || !Array.isArray(saved?.messages)) return;
-      const added = this.store.addMany(saved.messages.map(message =>
-        // v0.12 and earlier interpreted a time-only DOM label as today's date.
-        // Old cached DOM dates must be re-observed before they can be filtered.
-        saved.dateSchema !== 1 && message.source === 'dom' ? {...message,date:'',dateVerified:false} : message));
-      this.restored = added > 0;
-      if (added) {
-        if (!this.collection.active) this.collection = { ...this.collection, reachedStart: saved.collectionSchema===2&&Boolean(saved.reachedStart), status: saved.collectionSchema===2&&saved.reachedStart ? 'complete' : 'restored' };
-        this.events.emit('dialogs:progress', this.store.stats());
-        this.events.emit('dialogs:collecting', { ...this.collection });
-        this.logger.info('Restored collection session', peerId, added);
-      }
-    } catch (error) { this.logger.warn('Could not restore collection session', error); }
+  async restoreSession(peerId,token){
+    if(peerId==null)return;
+    const result=await this.persistence.load(peerId);
+    if(!this.running||token!==this.restoreToken||peerId!==this.peerId||!this.contextAvailable())return;
+    if(!result.ok){
+      if(result.code!=='context_invalidated')this.setCacheStatus({status:'restore_error',code:result.code});
+      return;
+    }
+    const saved=result.saved;
+    if(!Array.isArray(saved?.messages))return;
+    const added=this.store.addMany(validCachedMessages(saved,peerId));
+    this.restored=added>0;
+    this.setCacheStatus({status:'saved',count:saved.messages.length,savedAt:saved.savedAt});
+    if(added){
+      if(!this.collection.active)this.collection={...this.collection,reachedStart:saved.collectionSchema===2&&Boolean(saved.reachedStart),status:saved.collectionSchema===2&&saved.reachedStart?'complete':'restored'};
+      this.events.emit('dialogs:progress',this.store.stats());
+      this.events.emit('dialogs:collecting',{...this.collection});
+      this.logger.info('Restored collection session',peerId,added);
+    }
   }
 
-  schedulePersist() {
-    clearTimeout(this.saveTimer);
-    this.saveTimer = setTimeout(() => this.persistSession(), 750);
+  schedulePersist(){
+    if(!this.running||!this.contextAvailable()||this.saveTimer!=null)return;
+    const wait=Math.max(SAVE_INTERVAL_MS,this.saveBackoffUntil-Date.now());
+    this.saveTimer=setTimeout(()=>{this.saveTimer=null;void this.persistSession();},wait);
   }
 
-  async persistSession() {
-    clearTimeout(this.saveTimer);
-    if (this.peerId == null || !this.store.messages.size) return;
-    const key = sessionKey(this.peerId);
-    try {
-      await chrome.storage.local.set({ [key]: { peerId: this.peerId, title: getDialogTitle(), savedAt: new Date().toISOString(), dateSchema:1, collectionSchema:2, reachedStart: Boolean(this.collection.reachedStart), messages: this.store.values() } });
-    } catch (error) { this.logger.warn('Could not persist collection session', error); }
+  async persistSession(){
+    clearTimeout(this.saveTimer);this.saveTimer=null;
+    if(!this.contextAvailable()||this.peerId==null||!this.store.messages.size)return;
+    const peerId=this.peerId,token=this.restoreToken;
+    const snapshot={peerId,title:this.dialogTitle,savedAt:new Date().toISOString(),dateSchema:1,collectionSchema:2,reachedStart:Boolean(this.collection.reachedStart),messages:this.store.values()};
+    const result=await this.persistence.save(snapshot);
+    if(peerId!==this.peerId||token!==this.restoreToken||!this.contextAvailable())return;
+    if(result.ok){
+      this.saveBackoffUntil=0;
+      this.setCacheStatus({status:'saved',count:result.count,savedAt:result.savedAt});
+    }else if(result.code!=='context_invalidated'){
+      this.saveBackoffUntil=Date.now()+SAVE_ERROR_BACKOFF_MS;
+      // Do not lose the in-memory messages or interrupt ZIP creation. Report
+      // the issue in the UI and back off instead of spamming Chrome errors.
+      this.setCacheStatus({status:result.code==='quota'?'quota':'save_error',code:result.code});
+      if(this.running&&this.saveTimer!=null){clearTimeout(this.saveTimer);this.saveTimer=null;}
+      if(this.running)this.schedulePersist();
+    }
+    return result;
   }
 
   async collectFullHistory() {
@@ -118,7 +156,11 @@ export class DialogCollector {
   }
 
   async collectForExport(scope, {signal,onProgress} = {}) {
+    if(!this.contextAvailable())throw Object.assign(new Error('Перезагрузите страницу VK (F5)'),{name:'AbortError'});
     this.syncPeer();
+    const requestedPeer=this.peerId;
+    await this.restoreTask;
+    if(!this.contextAvailable()||requestedPeer!==this.peerId||signal?.aborted)throw Object.assign(new Error('Сбор истории отменён'),{name:'AbortError'});
     if (this.peerId == null) throw new Error('Откройте нужный диалог VK');
     if (this.collection.active) throw new Error('Сбор истории уже выполняется');
     if (!scope.autoCollect) {
@@ -128,8 +170,8 @@ export class DialogCollector {
     const peer = this.peerId;
     const token = ++this.runToken;
     const check = async () => {
-      while (this.collection.paused && token===this.runToken && !signal?.aborted && !this.collection.cancelled) await delay(200);
-      if (!this.running || token!==this.runToken || peer!==getPeerId() || signal?.aborted || this.collection.cancelled) {
+      while (this.contextAvailable()&&this.collection.paused && token===this.runToken && !signal?.aborted && !this.collection.cancelled) await delay(200);
+      if (!this.contextAvailable() || !this.running || token!==this.runToken || peer!==getPeerId() || signal?.aborted || this.collection.cancelled) {
         const error=new Error('Сбор истории отменён или открыт другой диалог');
         error.name='AbortError'; throw error;
       }
@@ -216,11 +258,13 @@ export class DialogCollector {
       this.ingestDom(container);
       this.requestNetworkScan();
       await delay(350);await check();
-      this.setCollection({...result,unverifiedGaps:this.store.stats().uncollected,active:false,status:result.reachedStart?'complete':result.termination==='start_date_crossed'||result.termination==='recent_count_reached'?'period-complete':'stable'});
-      this.persistSession();
+      this.setCollection({...result,unverifiedGaps:this.store.stats().uncollected,active:true,status:result.reachedStart?'complete':result.termination==='start_date_crossed'||result.termination==='recent_count_reached'?'period-complete':'stable'});
+      await this.persistSession();
+      await check();
+      this.setCollection({active:false});
       return this.snapshot();
     } catch (error) {
-      if (token===this.runToken) this.setCollection({status:error.name==='AbortError'?'cancelled':'stable',termination:error.name==='AbortError'?'cancelled':'collection_error'});
+      if (token===this.runToken&&this.contextAvailable()) {this.setCollection({status:error.name==='AbortError'?'cancelled':'stable',termination:error.name==='AbortError'?'cancelled':'collection_error'});this.schedulePersist();}
       throw error;
     } finally {
       if (token===this.runToken) this.setCollection({active:false,paused:false});
@@ -241,8 +285,6 @@ export class DialogCollector {
     this.events.emit('dialogs:collecting', { ...this.collection });
   }
 }
-
-function sessionKey(peerId) { return `dialogCollectorSession:${peerId}`; }
 
 function delay(timeout) { return new Promise((resolve) => setTimeout(resolve, timeout)); }
 

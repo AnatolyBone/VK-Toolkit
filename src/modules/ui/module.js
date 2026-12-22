@@ -1,3 +1,4 @@
+import {removeExtensionListener} from '../../core/lifecycle.js';
 import { mountStyle } from './hideClips.js';
 import { clipsCss, compactMenuCss } from './hideClips.js';
 import { storiesCss } from './hideStories.js';
@@ -22,5 +23,5 @@ export default {
     storageListener = (changes, area) => { if (area === 'sync' && changes.ui) apply({ hideClips: false, hideStories: false, compactMenu: false, customCss: '', ...changes.ui.newValue }); };
     chrome.storage.onChanged.addListener(storageListener);
   },
-  destroy() { styles.forEach((style) => style.remove()); styles = []; if (storageListener) chrome.storage.onChanged.removeListener(storageListener); storageListener = null; },
+  destroy() { styles.forEach((style) => style.remove()); styles = []; if (storageListener) removeExtensionListener(()=>chrome.storage.onChanged,storageListener); storageListener = null; },
 };
