@@ -41,7 +41,7 @@ export class DialogRenderer {
         select,input{font:inherit;color:#fff;background:#27282c;border:1px solid #51535b;border-radius:7px;min-width:0;width:100%;padding:8px;color-scheme:dark}
         input[readonly]{color:#a7aab2}
         input[type=checkbox]{width:15px;height:15px;margin:0;accent-color:#578dcd}
-        .check{display:flex;align-items:center;gap:7px;font-weight:400}
+        .check,.period-undated{display:flex;align-items:center;gap:7px;font-weight:400}
         .period-dates{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
         small{font-size:11px;color:#a9afb8;line-height:1.35}
         [data-period-summary]{display:block;margin:6px 0;color:#d0d5dc}
@@ -66,7 +66,7 @@ export class DialogRenderer {
         [data-health][data-state="warn"]{color:#e5ae55}
         .error{font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;margin-top:6px}
       </style>
-      <header><span>VK Toolkit · Экспорт <small>0.13.1</small></span><small data-dialog-title>Откройте диалог</small></header>
+      <header><span>VK Toolkit · Экспорт <small>0.13.2</small></span><small data-dialog-title>Откройте диалог</small></header>
       <div data-period-controls>${periodFieldsMarkup()}</div>
       <label class="check"><input data-wizard-media type="checkbox" checked> Скачать вложения в архив</label>
       <label class="check"><input data-wizard-encrypt type="checkbox"> Зашифровать архив паролем</label>
@@ -155,8 +155,8 @@ export class DialogRenderer {
     const snapshot=this.collector.snapshot();
     const messages=selectMessages(snapshot.messages,scope);
     const unknown=messageDateRange(snapshot.messages).undated;
-    preview.textContent=`Сейчас найдено: ${messages.length} сообщений. ${scope.autoCollect?'Недостающая история загрузится автоматически.':'Без дополнительной прокрутки.'}`+
-      (unknown&&(scope.dateFrom||scope.dateTo)?` Без даты: ${unknown} (исключаются из диапазона).`:'');
+    preview.textContent=`Сейчас найдено: ${messages.length} сообщений. ${scope.autoCollect?'Расширение попробует загрузить недостающую историю.':'Без дополнительной прокрутки.'}`+
+      (unknown&&(scope.dateFrom||scope.dateTo)?` Без даты: ${unknown} (в основной диапазон не входят).`:'');
   }
 
   async run(action) {
@@ -197,19 +197,25 @@ export class DialogRenderer {
   showExportProgress(detail){
     if(!this.root)return;
     const health=this.root.querySelector('[data-health]');
-    const partial=detail.stage==='complete'&&((detail.termination!=='collected_only'&&!detail.newestSettled)||['scroll_stalled','scroll_container_missing','collection_error'].includes(detail.termination)||detail.excludedWithoutDate>0);
+    const partial=detail.stage==='complete'&&((detail.termination!=='collected_only'&&!detail.newestSettled)||['history_top_unconfirmed','history_loading_timeout','scroll_stalled','scroll_container_missing','collection_error'].includes(detail.termination)||detail.excludedWithoutDate>0||detail.unverifiedGaps>0||detail.failed>0);
     health.dataset.state=detail.stage==='complete'?(partial?'warn':'ok'):'idle';
     if(detail.stage==='complete')this.lastExportCompleted=true;
     const mb=detail.bytes?` · ${(detail.bytes/1048576).toFixed(1)} МБ`:'';
     const labels={
-      collecting:detail.phase==='newest'?'Переход к последним сообщениям…':`Сбор истории · шаг ${detail.iteration} · в периоде ${detail.selected}/${detail.count}`,
+      collecting:detail.phase==='newest'?'Переход к последним сообщениям…':detail.phase==='retry'?`Повторная загрузка старых сообщений · попытка ${detail.attempt}/${detail.maxAttempts}`:detail.phase==='waiting'?'Ожидание загрузки истории ВК…':`Сбор истории · шаг ${detail.iteration} · в периоде ${detail.selected}/${detail.count}`,
       preparing:'Подготовка данных…',
       'media-skipped':`Сохранено ссылками: ${detail.total||0} вложений`,
       building:`Упаковка архива${mb}…`,encrypting:`Шифрование архива${mb}…`,downloading:`Подготовка скачивания${mb}…`,
-      complete:`Готово · ${detail.messages||0} сообщений · медиа ${detail.downloaded||0}/${detail.total||0} · ошибок ${detail.failed||0} · ${formatDuration(detail.durationMs)}${mb}`
+      complete:`${partial?'Архив с предупреждениями':'Готово'} · ${detail.messages||0} сообщений · ${detail.mediaSkipped?'вложения ссылками: '+(detail.linked||0):'медиа '+(detail.downloaded||0)+'/'+(detail.total||0)+' · ошибок '+(detail.failed||0)} · ${formatDuration(detail.durationMs)}${mb}`
     };
     health.textContent=detail.stage==='media'?`Вложения ${detail.current}/${detail.total} · готово ${detail.downloaded} · ошибок ${detail.failed||0}${mb}`:labels[detail.stage]||'Экспорт…';
-    if(partial)health.textContent+=detail.excludedWithoutDate?` · без даты исключено: ${detail.excludedWithoutDate} · см. archive.json`:' · полнота не подтверждена, см. archive.json';
+    if(detail.oldestVisibleDate)health.textContent+=' · дошли до '+new Date(detail.oldestVisibleDate).toLocaleDateString('ru-RU');
+    if(detail.stage==='complete'&&['history_top_unconfirmed','history_loading_timeout','scroll_stalled','scroll_container_missing'].includes(detail.termination))health.textContent+=' · не удалось подтвердить начало выбранной истории';
+    if(detail.stage==='complete'&&detail.retryCount)health.textContent+=` · повторных загрузок: ${detail.retryCount}`;
+    if(detail.recoveredCalendarDays)health.textContent+=` · дата восстановлена по CMID: ${detail.recoveredCalendarDays}`;
+    if(detail.excludedWithoutDate)health.textContent+=` · без даты: ${detail.excludedWithoutDate}`+(detail.undatedSaved?` (отдельно: ${detail.undatedSaved})`:' (не включены)');
+    if(detail.unverifiedGaps)health.textContent+=` · непроверенные пропуски CMID: ${detail.unverifiedGaps}`;
+    if(partial)health.textContent+=' · см. archive.json';
     this.exportButton.textContent=detail.stage==='media'&&detail.total?`Скачивание ${Math.round(detail.current/detail.total*100)}%`:'Экспорт выполняется…';
   }
 
@@ -221,10 +227,9 @@ export class DialogRenderer {
     this.root.querySelector('[data-count]').textContent=String(stats.count);
     this.root.querySelector('[data-range]').textContent=stats.min==null?'—':`${stats.min} – ${stats.max}`;
     this.root.querySelector('[data-gaps]').textContent=String(stats.gaps||0);
-    const complete=snapshot.collection.reachedStart||snapshot.collection.status==='complete';
-    this.root.querySelector('[data-uncollected-label]').textContent=complete?'Нет CMID:':'Не собрано:';
+    this.root.querySelector('[data-uncollected-label]').textContent='Непроверенные CMID:';
     this.root.querySelector('[data-uncollected]').textContent=String(stats.uncollected||0);
-    this.root.querySelector('[data-progress]').style.width=`${complete?100:stats.coverage??0}%`;
+    this.root.querySelector('[data-progress]').style.width=`${stats.coverage??0}%`;
     const bytes=snapshot.messages.reduce((n,m)=>n+utf8Encoder.encode(m.text||'').length,0);
     this.root.querySelector('[data-size]').textContent=bytes<1e6?`${Math.ceil(bytes/1024)} КБ`:`${(bytes/1048576).toFixed(1)} МБ`;
     this.updateHealth(stats,snapshot.collection);
@@ -249,9 +254,9 @@ export class DialogRenderer {
     health.dataset.state='idle';
     if(collection?.active)health.textContent=collection.paused?'Сбор приостановлен':`Сбор истории · шаг ${collection.iteration}`;
     else if(collection?.status==='cancelled'){health.dataset.state='warn';health.textContent='Сбор остановлен пользователем';}
-    else if(collection?.status==='complete'){health.dataset.state='ok';health.textContent='Достигнуто начало доступной истории';}
+    else if(collection?.status==='complete'){health.dataset.state=stats.uncollected?'warn':'ok';health.textContent=stats.uncollected?'Прокрутка достигла верхней границы, но есть непроверенные пропуски CMID':'Достигнута верхняя граница истории в интерфейсе';}
     else if(collection?.status==='period-complete'){health.dataset.state='ok';health.textContent='Граница выбранного периода пройдена';}
-    else if(collection?.status==='stable'){health.dataset.state='warn';health.textContent='Сбор завершён · полнота не подтверждена';}
+    else if(collection?.status==='stable'){health.dataset.state='warn';health.textContent='Сбор завершён · полнота не подтверждена'+(collection.oldestVisibleDate?' · дошли до '+new Date(collection.oldestVisibleDate).toLocaleDateString('ru-RU'):'');}
     else health.textContent=stats.count?`Собрано ${stats.count} сообщений`:'Сбор ещё не запускался';
   }
   showError(message){if(!this.root)return;const node=this.root.querySelector('.error');node.textContent=message;node.hidden=!message;}

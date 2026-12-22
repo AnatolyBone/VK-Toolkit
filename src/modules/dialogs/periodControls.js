@@ -19,6 +19,7 @@ export function periodFieldsMarkup() {
   </div>
   <small data-date-hint hidden>Даты включительно. Одну границу можно оставить пустой.</small>
   <label data-recent-row hidden>Количество сообщений<input data-recent type="number" min="1" max="100000" value="1000"></label>
+  <label class="period-undated" data-undated-row hidden><input type="checkbox" data-include-undated> Сохранить без даты отдельно (могут быть вне периода)</label>
   <small data-period-summary aria-live="polite"></small>`;
 }
 
@@ -31,6 +32,8 @@ export class PeriodControls {
     this.to=root.querySelector('[data-date-to]');
     this.recent=root.querySelector('[data-recent]');
     this.summary=root.querySelector('[data-period-summary]');
+    this.undated=root.querySelector('[data-include-undated]');
+    this.undated.addEventListener('change',()=>this.validate());
     this.custom={dateFrom:'',dateTo:''};
     this.touched=false;
     this.select.addEventListener('change',()=> {this.touched=true;this.refreshFields();});
@@ -47,7 +50,9 @@ export class PeriodControls {
   }
 
   getOptions() {
-    return {rangeMode:this.select.value,recentCount:Number(this.recent.value),dateFrom:this.from.value||'',dateTo:this.to.value||''};
+    const options={rangeMode:this.select.value,recentCount:Number(this.recent.value),dateFrom:this.from.value||'',dateTo:this.to.value||''};
+    if(this.undated.checked&&Boolean(options.dateFrom||options.dateTo))options.includeUndated=true;
+    return options;
   }
   validate() {
     let scope=null,error=null;
@@ -65,6 +70,7 @@ export class PeriodControls {
     this.root.querySelector('[data-date-hint]').hidden=mode!=='custom'&&!preset;
     this.root.querySelector('[data-date-hint]').textContent=mode==='custom'?'Обе даты включительно. Одну можно оставить пустой.':'Обе даты включительно, по местному времени.';
     this.root.querySelector('[data-recent-row]').hidden=mode!=='recent';
+    this.root.querySelector('[data-undated-row]').hidden=mode!=='custom'&&!preset;
     this.from.readOnly=this.to.readOnly=mode!=='custom';
     this.from.value=preset?.dateFrom || (mode==='custom'?this.custom.dateFrom:'');
     this.to.value=preset?.dateTo || (mode==='custom'?this.custom.dateTo:'');
@@ -74,10 +80,11 @@ export class PeriodControls {
     const mode=options.rangeMode||'all';
     if (mode==='custom') this.custom={dateFrom:options.dateFrom||'',dateTo:options.dateTo||''};
     this.select.value=mode;
+    if('includeUndated' in options)this.undated.checked=Boolean(options.includeUndated);
     if(options.recentCount!=null)this.recent.value=String(options.recentCount);
     this.touched=touched;
     this.refreshFields();
   }
   setDefault(mode) {if(!this.touched)this.setOptions({rangeMode:mode},{touched:false});}
-  setDisabled(disabled) {for(const node of [this.select,this.from,this.to,this.recent])node.disabled=disabled;}
+  setDisabled(disabled) {for(const node of [this.select,this.from,this.to,this.recent,this.undated])node.disabled=disabled;}
 }

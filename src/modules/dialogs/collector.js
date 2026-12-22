@@ -1,7 +1,7 @@
 import { MessageStore, messageKey } from './dedupe.js';
-import { findMessageContainer, getDialogTitle, getPeerId, parseDomMessages, parseVisibleDomMessages, parseNetworkPayload } from './parser.js';
+import { findMessageContainer, historyLoading, getDialogTitle, getPeerId, parseDomMessages, parseVisibleDomMessages, parseNetworkPayload } from './parser.js';
 
-import { contains, resolvePeriod } from './period.js';
+import { contains, resolvePeriod, recoverCalendarDays } from './period.js';
 import { walkHistory } from './history.js';
 
 const idleCollection = () => ({ active:false,paused:false,cancelled:false,reachedStart:false,iteration:0,unchanged:0,status:'idle',termination:null,newestSettled:false,verifiedFromServer:false });
@@ -19,23 +19,30 @@ export class DialogCollector {
     this.restored = false;
     this.collection = idleCollection();
     this.runToken = 0;
+    this.pendingHistory=0;
+    this.pendingHistoryAt=0;
   }
 
   start() {
     this.running = true;
     this.syncPeer();
     this.ingestDom();
+    this.requestNetworkScan();
     this.observer = new MutationObserver((mutations) => {
-      for (const mutation of mutations) for (const node of mutation.addedNodes) {
-        if (node.nodeType === Node.ELEMENT_NODE) this.ingestDom(node);
+      const rows=new Set();
+      for(const mutation of mutations)for(const node of mutation.addedNodes){
+        if(node.nodeType!==Node.ELEMENT_NODE)continue;
+        rows.add(node.closest?.('.ConvoHistory__messageBlock,[data-cmid],[data-conversation-message-id],[data-message-id],.im-mess[data-msgid]')||node);
       }
+      for(const row of rows)this.ingestDom(row);
     });
     this.observer.observe(document.documentElement, { childList: true, subtree: true });
   }
 
   stop() { this.running = false; this.cancel(); this.observer?.disconnect(); clearTimeout(this.saveTimer); this.persistSession(); }
 
-  ingestNetwork(payload) { this.syncPeer(); this.add(parseNetworkPayload(payload)); }
+  requestNetworkScan(){if(this.peerId!=null)window.postMessage({type:'vk-toolkit:network-scan'},location.origin);}
+  ingestNetwork(payload) { this.syncPeer(); if(payload?.peerId!=null&&Number(payload.peerId)!==this.peerId)return; if(payload?.kind==='history-state'){this.pendingHistory=Number(payload.pending)||0;this.pendingHistoryAt=Date.now();return;} this.add(parseNetworkPayload(payload)); }
   ingestDom(root = document) { this.syncPeer(); this.add(parseDomMessages(root)); }
   add(messages) {
     const currentPeer = this.peerId;
@@ -53,7 +60,7 @@ export class DialogCollector {
   }
 
   snapshot() {
-    return { peerId: this.peerId, title: getDialogTitle(), messages: this.store.values(), stats: this.store.stats(), collection: { ...this.collection }, restored: this.restored };
+    return { peerId: this.peerId, title: getDialogTitle(), messages: recoverCalendarDays(this.store.values()), stats: this.store.stats(), collection: { ...this.collection }, restored: this.restored };
   }
 
   syncPeer() {
@@ -62,7 +69,7 @@ export class DialogCollector {
     if (this.collection.active) this.cancel();
     ++this.runToken;
     if (this.peerId != null && this.store.messages.size) this.persistSession();
-    this.peerId = peerId;
+    this.peerId = peerId;this.pendingHistory=0;this.pendingHistoryAt=0;
     this.store.clear();
     this.collection = idleCollection();
     this.events.emit('dialogs:collecting',{...this.collection});
@@ -84,7 +91,7 @@ export class DialogCollector {
         saved.dateSchema !== 1 && message.source === 'dom' ? {...message,date:'',dateVerified:false} : message));
       this.restored = added > 0;
       if (added) {
-        if (!this.collection.active) this.collection = { ...this.collection, reachedStart: Boolean(saved.reachedStart), status: saved.reachedStart ? 'complete' : 'restored' };
+        if (!this.collection.active) this.collection = { ...this.collection, reachedStart: saved.collectionSchema===2&&Boolean(saved.reachedStart), status: saved.collectionSchema===2&&saved.reachedStart ? 'complete' : 'restored' };
         this.events.emit('dialogs:progress', this.store.stats());
         this.events.emit('dialogs:collecting', { ...this.collection });
         this.logger.info('Restored collection session', peerId, added);
@@ -102,7 +109,7 @@ export class DialogCollector {
     if (this.peerId == null || !this.store.messages.size) return;
     const key = sessionKey(this.peerId);
     try {
-      await chrome.storage.local.set({ [key]: { peerId: this.peerId, title: getDialogTitle(), savedAt: new Date().toISOString(), dateSchema:1, reachedStart: Boolean(this.collection.reachedStart), messages: this.store.values() } });
+      await chrome.storage.local.set({ [key]: { peerId: this.peerId, title: getDialogTitle(), savedAt: new Date().toISOString(), dateSchema:1, collectionSchema:2, reachedStart: Boolean(this.collection.reachedStart), messages: this.store.values() } });
     } catch (error) { this.logger.warn('Could not persist collection session', error); }
   }
 
@@ -133,6 +140,11 @@ export class DialogCollector {
     try {
       await check();
       this.ingestDom();
+      this.requestNetworkScan();
+      await delay(180);
+      await check();
+      container=findMessageContainer(container);
+      for(let attempt=0;!container&&attempt<5;attempt++){await delay(600);await check();container=findMessageContainer();}
       if (!container) {
         this.setCollection({active:false,status:'stable',termination:'scroll_container_missing'});
         return this.snapshot();
@@ -142,9 +154,13 @@ export class DialogCollector {
       const height = () => Math.max(0,container.scrollHeight-container.clientHeight);
       const reverse = () => container !== document.scrollingElement && (position()< -2 || getComputedStyle(container).flexDirection==='column-reverse');
       const read = async () => {
-        container=findMessageContainer() || container;
+        // Keep the real message viewport when it temporarily loses overflow.
+        container=findMessageContainer(container) || container;
         if (!container.isConnected && container !== document.scrollingElement) throw new Error('Контейнер истории исчез; повторите экспорт');
         this.ingestDom(container);
+        this.requestNetworkScan();
+        await delay(180);
+        await check();
         const visibleMap=new Map();
         for (const row of parseVisibleDomMessages(container)) {
           if (row.peer_id!=null && Number(row.peer_id)!==peer) continue;
@@ -156,26 +172,51 @@ export class DialogCollector {
         const pos=position(), max=height(), rev=reverse();
         const atNewest=rev?pos>=-2:pos>=max-2;
         const atOldest=rev?pos<=-max+2:pos<=2;
-        return {visible,position:pos,atNewest,atOldest,count:messages.length,
+        const loading=historyLoading(container)||(this.pendingHistory>0&&Date.now()-this.pendingHistoryAt<2000);
+        return {visible,position:pos,atNewest,atOldest,loading,count:messages.length,
           selected:scope.mode==='recent'?Math.min(scope.recentCount,messages.length):messages.filter(m=>contains(scope,m)).length,
           signature:JSON.stringify([messages.length,messages[0]?.conversation_message_id,messages.at(-1)?.conversation_message_id,Math.round(pos),Math.round(max),visible.map(m=>[messageKey(m),m.date])])};
       };
-      const move=(direction,jump)=>{
-        const rev=reverse(), max=height(), pos=position();
-        const target=direction==='newest' ? (rev?0:max) : Math.max(rev?-max:0,pos-Math.max(1,Math.floor(container.clientHeight*.65)));
-        if (container===document.scrollingElement) window.scrollTo(0,target);
+      const scrollTo=target=>{
+        if(container===document.scrollingElement)window.scrollTo({top:target,behavior:'instant'});
+        else if(typeof container.scrollTo==='function')container.scrollTo({top:target,behavior:'instant'});
         else container.scrollTop=target;
         container.dispatchEvent(new Event('scroll',{bubbles:true}));
       };
+      const move=(direction)=>{
+        const rev=reverse(),max=height(),pos=position(),step=Math.max(1,Math.floor(container.clientHeight*.65));
+        const oldest=rev?-max:0,newest=rev?0:max;
+        const target=direction==='newest'?newest:direction==='newer'?Math.min(newest,pos+step):Math.max(oldest,pos-step);
+        scrollTo(target);
+      };
+      const waitChecked=async(ms)=>{
+        for(let left=ms;left>0;left-=Math.min(400,left)){await delay(Math.min(400,left));await check();}
+      };
+      const retryEdge=async(attempt,atTop)=>{
+        // Leave the threshold and scroll back so VK receives a real position
+        // change instead of repeated synthetic scroll events at zero.
+        container=findMessageContainer(container)||container;
+        const before=position(),max=height(),newest=reverse()?0:max;
+        const oldest=reverse()?-max:0;
+        scrollTo(Math.min(newest,before+Math.max(150,Math.floor(container.clientHeight*.8))));
+        await waitChecked(500);
+        this.ingestDom(container);
+        const currentOldest=reverse()?-height():0;
+        scrollTo(atTop?currentOldest:Math.max(currentOldest,before-Math.max(100,Math.floor(container.clientHeight*.35))));
+        this.requestNetworkScan();
+        await waitChecked(2200+attempt*1800);
+      };
       const progress = detail => {
         if (token!==this.runToken) return;
-        this.setCollection({iteration:detail.iteration,unchanged:detail.unchanged,phase:detail.phase,selected:detail.selected});
+        this.setCollection({iteration:detail.iteration,unchanged:detail.unchanged,phase:detail.phase,selected:detail.selected,oldestVisibleDate:detail.oldestVisibleDate,retryCount:detail.retryCount});
         onProgress?.({stage:'collecting',...detail});
       };
-      const result = await walkHistory({check,read,move,wait:atEdge=>delay(atEdge?1600:450),progress},scope);
+      const result = await walkHistory({check,read,move,retryEdge,wait:atEdge=>waitChecked(atEdge?1600:450),progress},scope);
       await check();
       this.ingestDom(container);
-      this.setCollection({...result,active:false,status:result.reachedStart?'complete':result.termination==='start_date_crossed'||result.termination==='recent_count_reached'?'period-complete':'stable'});
+      this.requestNetworkScan();
+      await delay(350);await check();
+      this.setCollection({...result,unverifiedGaps:this.store.stats().uncollected,active:false,status:result.reachedStart?'complete':result.termination==='start_date_crossed'||result.termination==='recent_count_reached'?'period-complete':'stable'});
       this.persistSession();
       return this.snapshot();
     } catch (error) {

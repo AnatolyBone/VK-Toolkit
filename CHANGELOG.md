@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.13.2
+
+### Fixed
+
+- History traversal no longer treats a stable top scroll position as proof of the beginning. It prefers scroll containers with rendered message rows, waits for active history loads, re-arms lazy loading up to three times per stalled boundary, and reports incomplete history if older messages remain unavailable. Newest/oldest progress, retry count and oldest visible date are included in diagnostics.
+- Added regression tests for history initially stopping in September, eventual older-page loading, persistent stalls and pending requests.
+- Expanded VK date extraction from DOM day headings, explicit relative labels, timestamp aliases and wrapped JSON; re-scan recycled React rows and reconcile CMID/global message IDs. Recover calendar day only when dated neighbors in the same peer bracket a CMID with the same day. Never invent clock times.
+- Added an opt-in separate JSON/TXT export of undated messages (may be outside the chosen interval); date precision and source are retained.
+- Disabled media downloading is reported as links, not errors. Large unverified CMID gaps no longer count as confirmed missing history or advance the incremental checkpoint.
+- Added content-free date diagnostics and archive schema 7.
+
 ## 0.13.1
 
 ### Fixed

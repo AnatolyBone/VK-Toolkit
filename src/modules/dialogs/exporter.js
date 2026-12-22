@@ -1,6 +1,6 @@
 import { encryptBytes } from '../../core/encryption.js';
 import { analyzeCmids } from './dedupe.js';
-import { resolvePeriod, selectMessages, periodReport } from './period.js';
+import { resolvePeriod, selectMessages, periodReport, isDatePeriod, messageTime } from './period.js';
 
 const encoder = new TextEncoder();
 
@@ -23,11 +23,17 @@ export async function exportDialog(snapshot, { logger, settings = {}, incrementa
     { name: `${folder}dialog.html`, data: asHtml(snapshot.messages, snapshot.peerId) },
     { name: `${folder}media/`, data: new Uint8Array() },
   ];
+  if(snapshot.undatedMessages.length){
+    entries.push({name:`${folder}undated-messages.json`,data:pretty({note:'Дата не подтверждена; эти сообщения могут находиться вне выбранного периода. Медиа не скачивались.',messages:snapshot.undatedMessages.map(publicMessage)})});
+    entries.push({name:`${folder}undated-messages.txt`,data:'Дата не подтверждена; сообщения могут находиться вне выбранного периода.\n\n'+asText(snapshot.undatedMessages)});
+  }
   const media = settings.downloadMedia === false
     ? skipMediaDownloads(dialog, onProgress)
     : await appendMedia(entries, dialog, folder, logger, onProgress, signal);
   entries.push({ name: `${folder}failed-media.json`, data: pretty(media.unavailable) });
+  if(media.downloadSkipped)entries.push({name:`${folder}linked-media.json`,data:pretty(media.skipped)});
   entries.push({ name: `${folder}diagnostics.json`, data: pretty(buildDiagnostics(snapshot, dialog, media)) });
+  entries.push({name:`${folder}date-diagnostics.json`,data:pretty(snapshot.dateDiagnostics)});
   throwIfAborted(signal);
   notifyProgress(onProgress, { stage: 'building', downloaded: media.downloaded, total: media.discovered, bytes: media.totalBytes });
   entries.push({ name: `${folder}viewer.html`, data: asViewer(snapshot.messages, snapshot, media.files) });
@@ -47,7 +53,7 @@ export async function exportDialog(snapshot, { logger, settings = {}, incrementa
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
   const durationMs = Math.round(performance.now() - startedAt);
-  notifyProgress(onProgress, { stage: 'complete', termination:snapshot.collection?.termination, newestSettled:snapshot.collection?.newestSettled, excludedWithoutDate:snapshot.period?.excludedWithoutDate || 0, bytes: output.length, messages: snapshot.messages.length, downloaded: media.downloaded, failed: media.unavailable.length, retries: media.retries || 0, total: media.discovered, durationMs });
+  notifyProgress(onProgress, { stage: 'complete', termination:snapshot.collection?.termination, oldestVisibleDate:snapshot.collection?.oldestVisibleDate, retryCount:snapshot.collection?.retryCount||0, newestSettled:snapshot.collection?.newestSettled, excludedWithoutDate:snapshot.period?.excludedWithoutDate || 0, undatedSaved:snapshot.undatedMessages.length, recoveredCalendarDays:snapshot.period?.recoveredCalendarDays||0, unverifiedGaps:snapshot.collection?.unverifiedGaps||0, mediaSkipped:media.downloadSkipped, linked:media.skipped?.length||0, bytes: output.length, messages: snapshot.messages.length, downloaded: media.downloaded, failed: media.unavailable.length, retries: media.retries || 0, total: media.discovered, durationMs });
   return { count: snapshot.messages.length, maxCmid: snapshot.stats.max, bytes: output.length, media, durationMs };
 }
 
@@ -61,9 +67,10 @@ export function prepareSnapshot(snapshot, settings, incrementalFrom) {
   if (incrementalFrom != null) messages = messages.filter((message) => Number.isFinite(message.conversation_message_id) && message.conversation_message_id > incrementalFrom);
   messages = selectMessages(messages,scope);
   const period = periodReport(snapshot.messages,messages,scope);
+  const dateDiagnostics=buildDateDiagnostics(snapshot,period);
   period.incrementalFrom = incrementalFrom;
   const aliases = new Map();
-  messages = messages.map((message) => {
+  const transform = (message) => {
     const copy = { ...message };
     if (copy.dateVerified === false) copy.date = '';
     if (settings.anonymize) {
@@ -82,9 +89,27 @@ export function prepareSnapshot(snapshot, settings, incrementalFrom) {
       copy.forwarded = (copy.forwarded || []).map(stripRelatedAttachments);
     }
     return copy;
-  });
+  };
+  messages=messages.map(transform);
+  const undatedMessages=isDatePeriod(scope)&&settings.includeUndated===true?snapshot.messages.filter(m=>messageTime(m)==null).map(transform):[];
+  period.undatedSavedSeparately=undatedMessages.length;
   const coverage = analyzeCmids(messages);
-  return { ...snapshot, peerId: settings.anonymize ? null : snapshot.peerId, title: settings.anonymize ? 'Обезличенный диалог' : snapshot.title, messages, incrementalFrom, period, stats: { count: messages.length, ...coverage } };
+  return { ...snapshot, peerId: settings.anonymize ? null : snapshot.peerId, title: settings.anonymize ? 'Обезличенный диалог' : snapshot.title, messages, undatedMessages, dateDiagnostics, incrementalFrom, period, stats: { count: messages.length, ...coverage } };
+}
+
+// Counts only: safe to share for debugging without exposing correspondence,
+ // participant IDs, media URLs or message text.
+function buildDateDiagnostics(snapshot,period){
+  const groups={};
+  for(const m of snapshot.messages){
+    const source=['network','dom'].includes(m.source)?m.source:'other';
+    const group=groups[source]??={total:0,withoutDate:0,withoutCmid:0,withoutId:0,dateOnly:0,recovered:0};
+    group.total++;if(messageTime(m)==null)group.withoutDate++;
+    if(m.conversation_message_id==null)group.withoutCmid++;if(m.id==null)group.withoutId++;
+    if(m.datePrecision==='day')group.dateOnly++;if(m.dateSource==='cmid-neighbors')group.recovered++;
+  }
+  const stats=analyzeCmids(snapshot.messages);
+  return {version:'0.13.2',collectedCount:period.collectedCount,selectedCount:period.selectedCount,withoutDate:period.collectedRange.undated,selectedRecovered:period.recoveredCalendarDays,bySource:groups,cmid:{count:stats.segments.reduce((n,s)=>n+s.count,0),missingCount:stats.missingTotal,unverifiedLargeGaps:stats.uncollected},collection:{termination:snapshot.collection?.termination||null,newestSettled:Boolean(snapshot.collection?.newestSettled),steps:snapshot.collection?.iteration||0,retryCount:snapshot.collection?.retryCount||0,oldestVisibleDate:snapshot.collection?.oldestVisibleDate||null,topReached:Boolean(snapshot.collection?.topReached)},requestedDates:{from:period.dateFrom,to:period.dateTo},actualDates:{earliest:period.actualRange.earliest,latest:period.actualRange.latest}};
 }
 
 export function filterMessagesByRange(messages, settings = {}) {
@@ -103,7 +128,7 @@ async function archiveManifest(snapshot, entries, media) {
     files.push({ path: entry.name.replace(/^VK Dialog Export\//, ''), bytes: data.length, sha256: await sha256(data) });
   }
   return {
-    schemaVersion: 6,
+    schemaVersion: 7,
     generator: { name: 'VK Toolkit', version: chrome.runtime.getManifest().version },
     exportedAt: new Date().toISOString(),
     peerId: snapshot.peerId,
@@ -115,6 +140,10 @@ async function archiveManifest(snapshot, entries, media) {
       historyStartReached:Boolean(snapshot.collection?.reachedStart),
       newestSettled:Boolean(snapshot.collection?.newestSettled),
       steps:snapshot.collection?.iteration || 0,
+      topReached:Boolean(snapshot.collection?.topReached),
+      retryCount:snapshot.collection?.retryCount||0,
+      oldestVisibleDate:snapshot.collection?.oldestVisibleDate||null,
+      unverifiedCmidGaps:snapshot.collection?.unverifiedGaps||0,
       verifiedFromServer:false
     },
     messages: {
@@ -126,10 +155,10 @@ async function archiveManifest(snapshot, entries, media) {
         missingCount: snapshot.stats.gaps || 0,
         missingRanges: snapshot.stats.missingRanges || [],
         historyStartReached: Boolean(snapshot.collection?.reachedStart || snapshot.collection?.status === 'complete'),
-        unavailableCount: snapshot.collection?.reachedStart || snapshot.collection?.status === 'complete' ? snapshot.stats.uncollected || 0 : 0,
-        unavailableRanges: snapshot.collection?.reachedStart || snapshot.collection?.status === 'complete' ? snapshot.stats.uncollectedRanges || [] : [],
-        probablyUncollectedCount: snapshot.collection?.reachedStart || snapshot.collection?.status === 'complete' ? 0 : snapshot.stats.uncollected || 0,
-        probablyUncollectedRanges: snapshot.collection?.reachedStart || snapshot.collection?.status === 'complete' ? [] : snapshot.stats.uncollectedRanges || [],
+        unavailableCount: 0,
+        unavailableRanges: [],
+        probablyUncollectedCount: snapshot.stats.uncollected || 0,
+        probablyUncollectedRanges: snapshot.stats.uncollectedRanges || [],
         collectedSegments: snapshot.stats.segments || [],
       },
       sources,
@@ -169,14 +198,14 @@ async function sha256(data) {
 }
 
 function publicMessage(item) {
-  return { id: item.id, conversation_message_id: item.conversation_message_id, date: item.date, author: item.author, text: item.text, attachments: item.attachments, reply: item.reply || null, forwarded: item.forwarded || [], reactions: item.reactions || [], service: item.service || null };
+  return { id: item.id, conversation_message_id: item.conversation_message_id, date: item.date, datePrecision:item.datePrecision||null, dateSource:item.dateSource||null, author: item.author, text: item.text, attachments: item.attachments, reply: item.reply || null, forwarded: item.forwarded || [], reactions: item.reactions || [], service: item.service || null };
 }
 function pretty(value) { return JSON.stringify(value, null, 2); }
 function buildAnalytics(messages) {
   const authors = {}; const days = {}; const hours = Array(24).fill(0); const words = {}; let attachments = 0;
   for (const message of messages) {
     const author = message.author || 'Без автора'; authors[author] = (authors[author] || 0) + 1;
-    const date = new Date(message.date); if (!Number.isNaN(date.valueOf())) { const day = date.toISOString().slice(0, 10); days[day] = (days[day] || 0) + 1; hours[date.getHours()]++; }
+    const date = message.datePrecision==='day'?new Date(message.date+'T00:00:00'):new Date(message.date); if (!Number.isNaN(date.valueOf())) { const day = date.toISOString().slice(0, 10); days[day] = (days[day] || 0) + 1; if(message.datePrecision!=='day')hours[date.getHours()]++; }
     attachments += message.attachments?.length || 0;
     for (const word of String(message.text || '').toLocaleLowerCase('ru').match(/[\p{L}\p{N}]{3,}/gu) || []) words[word] = (words[word] || 0) + 1;
   }
@@ -199,7 +228,7 @@ function buildDiagnostics(snapshot, messages, media) {
       messagesWithReactions: messages.filter((item) => item.reactions?.length).length,
       serviceMessages: messages.filter((item) => item.service).length,
     },
-    media: { discovered: media.discovered, downloaded: media.downloaded, unavailable: media.unavailable.length, retries: media.retries || 0 },
+    media: { discovered: media.discovered, downloaded: media.downloaded, unavailable: media.unavailable.length, skipped:media.skipped?.length||0, retries: media.retries || 0 },
   };
 }
 
@@ -344,7 +373,8 @@ function skipMediaDownloads(messages, onProgress) {
     limitBytes: 200_000_000,
     downloadSkipped: true,
     files: [],
-    unavailable: references.map((reference) => ({ ...reference, reason: 'Скачивание медиа отключено в настройках; сохранена исходная ссылка' })),
+    unavailable: [],
+    skipped: references.map((reference) => ({ ...reference, reason: 'Скачивание медиа отключено в настройках; сохранена исходная ссылка' })),
   };
 }
 

@@ -5,20 +5,40 @@
   const originalOpen = XMLHttpRequest.prototype.open;
   const originalSend = XMLHttpRequest.prototype.send;
   const interesting = (url) => /message|history|conversation|im\b/i.test(String(url));
-  const publish = (url, text) => {
+  const currentPeer=()=>{ const p=new URLSearchParams(location.search);const raw=p.get('sel')||p.get('peer')||p.get('peer_id')||location.pathname.match(/\/(?:im\/convo|im|mail)\/(-?\d+)/)?.[1];return /^c\d+$/.test(raw||'')?2_000_000_000+Number(raw.slice(1)):/^-?\d+$/.test(raw||'')?Number(raw):null; };
+  // Observe only ordinary history requests already issued by the VK page.
+  // Never send background history/API requests or capture credentials.
+  const historyRequests=new Map();let sequence=0;
+  const isHistoryRequest=url=>/getHistory|history|al_im\.php|messages\.get(?:ById|ByConversationMessageId)?(?:[/?&#]|$)/i.test(String(url));
+  const beginHistory=(url,peerId)=>{
+    if(peerId==null||!isHistoryRequest(url))return null;
+    const token=++sequence;historyRequests.set(token,{peerId,started:Date.now()});return token;
+  };
+  const endHistory=token=>{if(token!=null)historyRequests.delete(token);};
+  const publishState=()=>{
+    const peerId=currentPeer();let pending=0;
+    for(const [token,item] of historyRequests){
+      if(Date.now()-item.started>90000){historyRequests.delete(token);continue;}
+      if(item.peerId===peerId)pending++;
+    }
+    window.postMessage({type:'vk-toolkit:network-response',payload:{kind:'history-state',peerId,pending}},location.origin);
+  };
+  const publish = (url, text, peerId = currentPeer()) => {
     if (!interesting(url) || !text || text.length > 25_000_000) return;
-    window.postMessage({ type: 'vk-toolkit:network-response', payload: { url: String(url), text } }, location.origin);
+    window.postMessage({ type: 'vk-toolkit:network-response', payload: { url: String(url), text, peerId } }, location.origin);
   };
 
-  const scanned = new WeakSet();
+  const scanned = new WeakMap();
+  const ROWS='.ConvoHistory__messageBlock,[data-cmid],[data-conversation-message-id],[data-message-id],.im-mess[data-msgid]';
+  const CONTEXT='[class*=ReplyMessage],[class*=ForwardedMessage],[class*=QuotedMessage],[data-testid*=reply],[data-testid*=forwarded]';
   const compactRelated = (value, depth = 0) => {
     if (!value || typeof value !== 'object' || depth > 2) return null;
     const forwarded = value.fwd_messages ?? value.fwdMessages;
     return {
       id: value.id ?? value.message_id ?? value.messageId,
       conversation_message_id: value.conversation_message_id ?? value.conversationMessageId ?? value.cmid,
-      date: value.date ?? value.timestamp,
-      from_id: value.from_id ?? value.fromId ?? value.sender_id,
+      date: value.date ?? value.timestamp ?? value.created_at ?? value.createdAt ?? value.sent_at ?? value.sentAt,
+      from_id: value.from_id ?? value.fromId ?? value.sender_id ?? value.senderId,
       author: typeof value.author === 'string' ? value.author : '',
       text: typeof value.text === 'string' ? value.text : '',
       attachments: Array.isArray(value.attachments) ? value.attachments : [],
@@ -26,17 +46,25 @@
     };
   };
   const scanReactMessage = (element) => {
-    if (!element || scanned.has(element)) return;
-    scanned.add(element);
+    if(!element||element.closest(CONTEXT))return;
+    // Virtualized rows are reused; re-read when their content or React props change.
+    const propKey=Object.keys(element).find(key=>key.startsWith('__reactProps'));
+    const fingerprint=[element.dataset.cmid,element.dataset.conversationMessageId,element.dataset.messageId,element.textContent].join('|');
+    const prev=scanned.get(element),props=propKey?element[propKey]:null;
+    if(prev?.fingerprint===fingerprint&&prev?.props===props&&prev?.complete)return;
     const roots = [];
     let node = element;
     for (let level = 0; node && level < 4; level++, node = node.parentElement) {
       for (const key of Object.keys(node)) {
-        if (key.startsWith('__reactProps') || key.startsWith('__reactFiber')) roots.push(node[key]);
+        if(key.startsWith('__reactProps'))roots.push(node[key]);
+        if(key.startsWith('__reactFiber')){roots.push(node[key]?.memoizedProps,node[key]?.pendingProps);}
       }
     }
     const messages = findReactMessages(roots);
-    if (messages.length) publish('im-react-dom', JSON.stringify({ items: messages }));
+    const peerId=currentPeer();
+    const scoped=messages.filter(m=>m.peer_id==null||Number(m.peer_id)===peerId);
+    scanned.set(element,{fingerprint,props,complete:scoped.some(m=>m.date!=null)});
+    if(scoped.length)publish('im-react-dom', JSON.stringify({items:scoped}),peerId);
   };
 
   const findReactMessages = (roots) => {
@@ -45,12 +73,14 @@
       if (!value || typeof value !== 'object' || visited.has(value) || depth > 12 || inspected++ > 8000) return;
       visited.add(value);
       const cmid = value.conversation_message_id ?? value.conversationMessageId ?? value.cmid;
-      if (cmid != null && (value.text != null || value.date != null || value.from_id != null || value.fromId != null)) found.push({
+      const id=value.id??value.message_id??value.messageId;
+      const explicitPeer=value.peer_id??value.peerId;
+      if ((cmid!=null||(id!=null&&explicitPeer!=null&&(value.from_id!=null||value.fromId!=null||value.senderId!=null)&&(value.date!=null||value.timestamp!=null||value.createdAt!=null))) && (value.text != null || value.date != null || value.timestamp != null || value.createdAt != null || value.from_id != null || value.fromId != null)) found.push({
         id: value.id ?? value.message_id ?? value.messageId,
         conversation_message_id: cmid,
         peer_id: value.peer_id ?? value.peerId,
-        date: value.date ?? value.timestamp,
-        from_id: value.from_id ?? value.fromId ?? value.sender_id,
+        date: value.date ?? value.timestamp ?? value.created_at ?? value.createdAt ?? value.sent_at ?? value.sentAt,
+        from_id: value.from_id ?? value.fromId ?? value.sender_id ?? value.senderId,
         author: typeof value.author === 'string' ? value.author : '',
         text: typeof value.text === 'string' ? value.text : '',
         attachments: Array.isArray(value.attachments) ? value.attachments : [],
@@ -61,20 +91,24 @@
       });
       if (Array.isArray(value)) { for (const child of value) walk(child, depth + 1); return; }
       for (const [key, child] of Object.entries(value)) {
-        if (key === 'return' || key === 'child' || key === 'sibling' || key === 'stateNode' || key === '_owner') continue;
+        if (['return','child','sibling','stateNode','_owner','reply_message','replyMessage','fwd_messages','fwdMessages','forwarded'].includes(key)) continue;
         walk(child, depth + 1);
       }
     };
     roots.forEach((root) => walk(root, 0));
-    return [...new Map(found.map((item) => [item.conversation_message_id, item])).values()];
+    const unique=new Map();for(const item of found){const key=String(item.peer_id??'')+':'+(item.conversation_message_id!=null?'c'+item.conversation_message_id:'i'+item.id);const prev=unique.get(key);if(!prev)unique.set(key,item);else unique.set(key,{...prev,...item,date:item.date??prev.date,attachments:item.attachments?.length?item.attachments:prev.attachments,text:item.text||prev.text});}return [...unique.values()];
   };
 
-  const scanExisting = () => document.querySelectorAll('.ConvoHistory__messageBlock').forEach(scanReactMessage);
+  const scanExisting = () => document.querySelectorAll(ROWS).forEach(scanReactMessage);
+  let scanTimer;
+  const requestScan=event=>{if(event.source!==window||event.origin!==location.origin||event.data?.type!=='vk-toolkit:network-scan')return;publishState();clearTimeout(scanTimer);scanTimer=setTimeout(scanExisting,80);};
+  window.addEventListener('message',requestScan);
   const reactObserver = new MutationObserver((mutations) => {
     for (const mutation of mutations) for (const added of mutation.addedNodes) {
       if (!(added instanceof Element)) continue;
-      if (added.matches('.ConvoHistory__messageBlock')) scanReactMessage(added);
-      added.querySelectorAll?.('.ConvoHistory__messageBlock').forEach(scanReactMessage);
+      if (added.matches(ROWS)) scanReactMessage(added);
+      else if(added.closest(ROWS))scanReactMessage(added.closest(ROWS));
+      added.querySelectorAll?.(ROWS).forEach(scanReactMessage);
     }
   });
   const startReactObserver = () => {
@@ -86,26 +120,34 @@
   else document.addEventListener('readystatechange', startReactObserver, { once: true });
 
   window.fetch = async function (...args) {
-    const response = await originalFetch.apply(this, args);
-    if (interesting(args[0]?.url || args[0])) response.clone().text().then((text) => publish(response.url, text)).catch(() => {});
-    return response;
+    const peerId=currentPeer(),url=args[0]?.url||args[0],token=beginHistory(url,peerId);
+    try{
+      const response=await originalFetch.apply(this,args);
+      if(interesting(url)){
+        response.clone().text().then(text=>publish(response.url||url,text,peerId)).catch(()=>{}).finally(()=>endHistory(token));
+      }else endHistory(token);
+      return response;
+    }catch(error){endHistory(token);throw error;}
   };
   XMLHttpRequest.prototype.open = function (method, url, ...rest) {
-    this.__vkToolkitUrl = url;
-    return originalOpen.call(this, method, url, ...rest);
+    this.__vkToolkitUrl=url;this.__vkToolkitPeer=currentPeer();
+    return originalOpen.call(this,method,url,...rest);
   };
   XMLHttpRequest.prototype.send = function (...args) {
-    if (interesting(this.__vkToolkitUrl)) this.addEventListener('load', () => {
-      if (!this.responseType || this.responseType === 'text') publish(this.responseURL || this.__vkToolkitUrl, this.responseText);
-    }, { once: true });
-    return originalSend.apply(this, args);
+    const token=beginHistory(this.__vkToolkitUrl,this.__vkToolkitPeer);
+    if(token!=null)this.addEventListener('loadend',()=>endHistory(token),{once:true});
+    if(interesting(this.__vkToolkitUrl))this.addEventListener('load',()=>{
+      if(!this.responseType||this.responseType==='text')publish(this.responseURL||this.__vkToolkitUrl,this.responseText,this.__vkToolkitPeer);
+      else if(this.responseType==='json'&&this.response)try{publish(this.responseURL||this.__vkToolkitUrl,JSON.stringify(this.response),this.__vkToolkitPeer);}catch{}
+    },{once:true});
+    try{return originalSend.apply(this,args);}catch(error){endHistory(token);throw error;}
   };
   window.addEventListener('message', function stop(event) {
     if (event.source !== window || event.data?.type !== 'vk-toolkit:network-stop') return;
     window.fetch = originalFetch;
     XMLHttpRequest.prototype.open = originalOpen;
     XMLHttpRequest.prototype.send = originalSend;
-    reactObserver.disconnect();
+    reactObserver.disconnect();clearTimeout(scanTimer);window.removeEventListener('message',requestScan);
     window.__vkToolkitNetworkBridge = false;
     window.removeEventListener('message', stop);
   });

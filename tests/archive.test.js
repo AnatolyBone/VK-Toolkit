@@ -23,21 +23,21 @@ test('real ZIP export filters media and records actual / requested dates, includ
   globalThis.document={createElement:()=>({click(){filename=this.download;}})};
   URL.createObjectURL=blob=>{captured=blob;return 'blob:test';};URL.revokeObjectURL=()=>{};
   globalThis.setTimeout=(fn,ms,...args)=>ms===60000?0:oldTimeout(fn,ms,...args);
-  globalThis.chrome={runtime:{getManifest:()=>({version:'0.13.0'}),sendMessage:async msg=>{
+  globalThis.chrome={runtime:{getManifest:()=>({version:'0.13.2'}),sendMessage:async msg=>{
     if(msg.type==='media:fetch'){fetched.push(msg.url);return {ok:true,token:'fake',size:3,chunks:1,contentType:'image/jpeg'};}
     if(msg.type==='media:chunk')return {ok:true,base64:'AQID'};
     return {ok:true};
   }}};
-  const exportFor=async(from,to)=>{
+  const exportFor=async(from,to,options={})=>{
     const scope=resolvePeriod({rangeMode:'custom',dateFrom:from,dateTo:to});
-    const result=await exportDialog(snapshot,{settings:{resolvedPeriod:scope,downloadMedia:true}});
+    const result=await exportDialog(snapshot,{settings:{resolvedPeriod:scope,downloadMedia:true,...options}});
     return {result,files:entries(new Uint8Array(await captured.arrayBuffer()))};
   };
   try {
     let output=await exportFor('2026-11-02','2026-11-03');
     const parse=(files,name)=>JSON.parse(new TextDecoder().decode(files.get('VK Dialog Export/'+name)));
     let report=parse(output.files,'archive.json');
-    assert.equal(output.result.count,2);assert.equal(report.schemaVersion,6);
+    assert.equal(output.result.count,2);assert.equal(report.schemaVersion,7);
     assert.deepEqual(parse(output.files,'dialog.json').map(m=>m.id),[2,3]);
     assert.deepEqual(fetched,['https://test.userapi.com/photo-2.jpg','https://test.userapi.com/photo-3.jpg']);
     assert.equal(report.requestedPeriod.excludedWithoutDate,1);assert.equal(report.requestedPeriod.selectedCount,2);
@@ -56,5 +56,24 @@ test('real ZIP export filters media and records actual / requested dates, includ
     assert.equal(report.messages.count,0);assert.equal(report.requestedPeriod.excludedWithoutDate,1);
     assert.deepEqual(parse(output.files,'dialog.json'),[]);
     assert.equal(fetched.length,2);
+    output=await exportFor('2026-11-02','2026-11-03',{downloadMedia:false,includeUndated:true});
+    report=parse(output.files,'archive.json');
+    assert.equal(report.messages.count,2);
+    assert.equal(report.media.downloadSkipped,true);
+    assert.equal(report.media.unavailable.length,0);
+    assert.equal(report.media.skipped.length,2);
+    assert.equal(report.requestedPeriod.undatedSavedSeparately,1);
+    assert.equal(parse(output.files,'undated-messages.json').messages[0].id,5);
+    assert.deepEqual(parse(output.files,'failed-media.json'),[]);
+    assert.equal(parse(output.files,'linked-media.json').length,2);
+    assert.equal(fetched.length,2);
+    const diagnostic=parse(output.files,'date-diagnostics.json');
+    assert.equal(diagnostic.withoutDate,1);assert.equal(diagnostic.bySource.network.total,5);
+    assert(!JSON.stringify(diagnostic).includes('Alice'));assert(!JSON.stringify(diagnostic).includes('photo-'));
+    output=await exportFor('2026-11-02','2026-11-03',{downloadMedia:false,includeUndated:true,anonymize:true});
+    const undated=parse(output.files,'undated-messages.json').messages[0];
+    assert.equal(undated.id,null);assert.notEqual(undated.author,'Alice');assert.deepEqual(undated.attachments,[]);
+    output=await exportFor('2026-11-02','2026-11-03',{downloadMedia:false});
+    assert(!output.files.has('VK Dialog Export/undated-messages.json'));
   } finally {URL.createObjectURL=oldCreate;URL.revokeObjectURL=oldRevoke;globalThis.setTimeout=oldTimeout;delete globalThis.chrome;delete globalThis.document;}
 });

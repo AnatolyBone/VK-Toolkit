@@ -28,6 +28,7 @@ export function createDialogMessageHandler({extensionId,collector,renderer,readP
         dateFrom:raw.dateFrom,
         dateTo:raw.dateTo,
         recentCount:raw.recentCount,
+        includeUndated:raw.includeUndated===true,
         downloadMedia:raw.downloadMedia!==false,
         encrypt:Boolean(raw.encrypt)
       };

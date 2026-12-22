@@ -48,7 +48,7 @@ export default {
         const local = await chrome.storage.local.get('dialogArchiveState');
         const previous = local.dialogArchiveState?.[snapshot.peerId] || {};
         const result = await exportDialog(snapshot, { logger, settings, password, onProgress, signal, incrementalFrom: settings.incremental ? previous.lastCmid : null });
-        if (result.maxCmid != null && ['all','incremental'].includes(scope.mode) && snapshot.collection.reachedStart && snapshot.collection.newestSettled) {
+        if (result.maxCmid != null && ['all','incremental'].includes(scope.mode) && snapshot.collection.reachedStart && snapshot.collection.newestSettled && !snapshot.collection.unverifiedGaps) {
           // Re-read before writing to preserve updates from other tabs.
           const current = (await chrome.storage.local.get('dialogArchiveState')).dialogArchiveState || {};
           const lastCmid = Math.max(current[snapshot.peerId]?.lastCmid || 0,result.maxCmid);

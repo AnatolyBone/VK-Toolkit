@@ -74,6 +74,31 @@ export function messageTime(message) {
   const date = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? parseCalendarDate(raw)?.getTime() : Date.parse(raw);
   return Number.isFinite(date) ? date : null;
 }
+// CMIDs are ordered within one conversation. When two independently dated
+// neighboring messages bound an undated CMID on the same calendar day, only
+// the day is recoverable, not the clock time. Never chain inferred anchors.
+export function recoverCalendarDays(messages) {
+  const recovered=new Map(),groups=new Map();
+  for(const m of messages){
+    if(!Number.isFinite(m.conversation_message_id)||m.peer_id==null)continue;
+    const peer=String(m.peer_id);if(!groups.has(peer))groups.set(peer,[]);groups.get(peer).push(m);
+  }
+  for(const rows of groups.values()){
+    const sorted=[...rows].sort((a,b)=>a.conversation_message_id-b.conversation_message_id);
+    let anchor=null,pending=[];
+    for(const row of sorted){
+      const time=messageTime(row);
+      if(time==null){pending.push(row);continue;}
+      if(anchor&&time>=anchor.time&&localDate(new Date(time))===localDate(new Date(anchor.time))){
+        for(const candidate of pending)if(candidate.conversation_message_id>anchor.cmid&&candidate.conversation_message_id<row.conversation_message_id){
+          recovered.set(candidate,{...candidate,date:localDate(new Date(time)),dateVerified:true,datePrecision:'day',dateSource:'cmid-neighbors'});
+        }
+      }
+      pending=[];anchor=row.dateSource==='cmid-neighbors'?null:{time,cmid:row.conversation_message_id};
+    }
+  }
+  return messages.map(m=>recovered.get(m)||m);
+}
 export function isDatePeriod(scope) { return scope.fromMs != null || scope.toExclusiveMs != null; }
 export function contains(scope,message) {
   if (!isDatePeriod(scope)) return true;
@@ -119,6 +144,8 @@ export function periodReport(messages,selected,scope) {
     timeZone:scope.timeZone, autoCollect:scope.autoCollect, collectedCount:messages.length, selectedCount:selected.length,
     collectedRange:range, actualRange:messageDateRange(selected),
     excludedWithoutDate:isDatePeriod(scope)?range.undated:0,
+    recoveredCalendarDays:selected.filter(m=>m.dateSource==='cmid-neighbors').length,
+    dateOnlyCount:selected.filter(m=>m.datePrecision==='day').length,
     beforeStart:scope.fromMs==null?0:messages.filter(m=>messageTime(m)!=null&&messageTime(m)<scope.fromMs).length,
     afterEnd:scope.toExclusiveMs==null?0:messages.filter(m=>messageTime(m)!=null&&messageTime(m)>=scope.toExclusiveMs).length
   };
